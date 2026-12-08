@@ -378,6 +378,32 @@ def test_every_entry_point_keeps_a_scope_outside_tensorrt(entry, graphs):
     assert _engine_count(graph) == 2
 
 
+def _placement(compiled):
+    """The regions of a compiled module and the number of engines around them."""
+    records = get_region_records(compiled)
+    # Raises if a region entered a TensorRT engine or lost its call.
+    audit_region_placement(compiled, records)
+    regions = [(r.id, r.route, r.backend, r.operator_key) for r in records]
+    return regions, _engine_count(compiled)
+
+
+@pytest.mark.parametrize("entry", ["torch_tensorrt", "ir_torch_compile"])
+@pytest.mark.parametrize("scoped", [Scoped, FusedScope])
+def test_torch_compile_places_a_scope_as_export_does(scoped, entry, graphs):
+    x = torch.randn(4, 16, device="cuda")
+    model = scoped().eval().cuda()
+    exported = torch_tensorrt.dynamo.compile(
+        torch.export.export(model, (x,)), inputs=[x], min_block_size=1
+    )
+    compiled = _build(entry, model, x)
+    # One annotated model: the same results, regions and engines on both paths.
+    _close(_run(compiled, x), _run(exported, x))
+    (graph,) = graphs
+    regions, engines = _placement(exported)
+    assert len(regions) == 1 and engines == 2
+    assert _placement(graph) == (regions, engines)
+
+
 @pytest.mark.parametrize("entry", ["torch_tensorrt", "ir_torch_compile"])
 def test_rules_place_modules_in_regions(entry, graphs):
     x = torch.randn(4, 16, device="cuda")

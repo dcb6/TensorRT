@@ -3,6 +3,8 @@
 
 """Shared region capture, compilation, serialization, and subprocess helpers."""
 
+import os
+import signal
 import subprocess
 import sys
 
@@ -40,12 +42,33 @@ def compile_regions(model, inputs, **overrides):
 
 
 def run_python(*args, timeout=120, cwd=None):
-    result = subprocess.run(
-        [sys.executable, *map(str, args)],
+    """Run Python in a new process and return what it prints.
+
+    faulthandler makes a process that crashes, or that has to be stopped, say
+    where it was.
+    """
+    process = subprocess.Popen(
+        [sys.executable, "-X", "faulthandler", *map(str, args)],
         cwd=cwd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return result.stdout
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            # faulthandler prints the stack of every thread on this signal.
+            process.send_signal(signal.SIGABRT)
+        else:
+            process.kill()
+        try:
+            stdout, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+        raise AssertionError(
+            f"No result after {timeout} seconds\n{stdout}{stderr}"
+        ) from None
+    assert process.returncode == 0, stdout + stderr
+    return stdout

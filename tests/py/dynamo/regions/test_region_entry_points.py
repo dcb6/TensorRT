@@ -729,6 +729,7 @@ def test_loaded_program_with_shared_storage_compiles_as_exported(case, strict):
 
 
 _FRESH_PROCESS = """
+import gc
 import json
 import sys
 
@@ -746,9 +747,13 @@ from torch_tensorrt.dynamo.region_compilation import (
 
 x = torch.load(f"{directory}/input.pt", weights_only=True).cuda()
 calls = []
+# As the test session does (tests/py/dynamo/conftest.py): release TensorRT
+# engines at a known point, not whenever the cyclic collector runs.
+gc.disable()
 
 
 def compile_program(name):
+    compiled = None
     try:
         compiled = torch_tensorrt.dynamo.compile(
             programs[name], inputs=[x], min_block_size=1
@@ -756,19 +761,23 @@ def compile_program(name):
         calls.clear()
         with torch.no_grad():
             output = compiled(x)
+        return {
+            "records": [
+                [r.id, r.route, r.owner, r.operator_key]
+                for r in get_region_records(compiled)
+            ],
+            "output": output.cpu().tolist(),
+            "operator_calls": len(calls),
+        }
     except Exception as error:
         return {
             "error": [base.__name__ for base in type(error).__mro__],
             "message": str(error),
         }
-    return {
-        "records": [
-            [r.id, r.route, r.owner, r.operator_key]
-            for r in get_region_records(compiled)
-        ],
-        "output": output.cpu().tolist(),
-        "operator_calls": len(calls),
-    }
+    finally:
+        compiled = None
+        gc.collect()
+        gc.collect()
 
 
 report = {
