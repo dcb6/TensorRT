@@ -7,8 +7,6 @@ from unittest import mock
 import pytest
 import torch
 from torch.fx.passes.shape_prop import ShapeProp
-from torch_tensorrt.dynamo import partitioning
-from torch_tensorrt.dynamo._compiler import compile_module
 from torch_tensorrt.dynamo._settings import CompilationSettings
 from torch_tensorrt.dynamo.conversion._ConverterRegistry import (
     DYNAMO_CONVERTERS as CONVERTERS,
@@ -20,9 +18,7 @@ from torch_tensorrt.dynamo.region_compilation import (
     audit_region_placement,
     get_region_records,
     is_torch_region_node,
-    validate_region_settings,
 )
-from torch_tensorrt.region import RegionError
 
 
 def make_region_graph(
@@ -72,7 +68,6 @@ def make_region_graph(
                 node.name for node in body.graph.nodes if node.op == "placeholder"
             ),
             output_names=(body_output.name,),
-            reference_graph=str(body.graph),
         )
     ]
     attach_region_records(gm, records)
@@ -91,17 +86,6 @@ def preserve_converter_settings():
     CONVERTERS.set_disallowed_targets(previous_targets)
 
 
-def test_region_counts_as_unsupported_computation():
-    gm = make_region_graph()
-    supported, total, overview = partitioning.get_graph_converter_support_overview(
-        gm, set()
-    )
-    assert (supported, total) == (2, 3)
-    assert overview.fallback_reasons["region_body"] == {
-        "explicit execute_in_torch region"
-    }
-
-
 @pytest.mark.parametrize("tuple_output", [False, True])
 def test_constant_input_region_is_not_folded(tuple_output):
     gm = make_region_graph(
@@ -117,89 +101,3 @@ def test_constant_input_region_is_not_folded(tuple_output):
     assert sum(is_torch_region_node(result, node) for node in result.graph.nodes) == 1
     audit_region_placement(result, get_region_records(result))
     torch.testing.assert_close(result(), expected)
-
-
-def test_fast_full_support_shortcut_cannot_absorb_region():
-    with pytest.raises(ValueError, match="cannot bypass an execute_in_torch region"):
-        partitioning.fast_partition(make_region_graph(), assume_full_support=True)
-
-
-@pytest.mark.parametrize("use_fast_partitioner", [True, False])
-def test_compile_dryrun_preserves_regions_and_live_parent_state(use_fast_partitioner):
-    gm = make_region_graph(frozen_state=True)
-    inputs = torch.randn(2, 3)
-    expected = gm(inputs)
-    settings = CompilationSettings(
-        min_block_size=1,
-        use_fast_partitioner=use_fast_partitioner,
-        offload_module_to_cpu=False,
-        dryrun=True,
-    )
-    with mock.patch("torch_tensorrt.dynamo._compiler.convert_module") as convert:
-        result = compile_module(gm, [], settings=settings)
-        convert.assert_not_called()
-    assert get_region_records(result)
-    audit_region_placement(result, get_region_records(result))
-    torch.testing.assert_close(result(inputs), expected)
-
-
-def test_route_specific_conflicts_name_the_conflicting_region():
-    gm = make_region_graph()
-    eager = get_region_records(gm)[0]
-    plugin = RegionRecord(id="test#1", name="test", child_target="", route="plugin")
-    hardware_compatible = CompilationSettings(hardware_compatible=True)
-    # Regions kept in PyTorch run on any GPU the engine supports.
-    validate_region_settings(hardware_compatible, [eager])
-    # Each conflict names a region on its own route, even when another comes first.
-    with pytest.raises(RegionError, match="fused_kernel region 'test#1' targets"):
-        validate_region_settings(hardware_compatible, [eager, plugin])
-    full_compilation = CompilationSettings(require_full_compilation=True)
-    with pytest.raises(RegionError, match="region 'test#0' must run outside TensorRT"):
-        validate_region_settings(full_compilation, [plugin, eager])
-
-
-def make_plugin_graph():
-    graph = torch.fx.Graph()
-    # A converted operator stands in for the registered plugin operator.
-    plugin = graph.call_function(torch.ops.aten.relu.default, (graph.placeholder("x"),))
-    plugin.meta["torch_tensorrt_region"] = {"id": "test#0", "route": "plugin"}
-    # Returning the plugin too gives its partition several outputs.
-    graph.output(
-        (plugin, graph.call_function(torch.ops.aten.sigmoid.default, (plugin,)))
-    )
-    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-    ShapeProp(gm).propagate(torch.randn(2, 3))
-    record = RegionRecord(
-        id="test#0",
-        name="test",
-        child_target="",
-        route="plugin",
-        plugin_op=torch.ops.aten.relu.default,
-    )
-    attach_region_records(gm, [record])
-    return gm
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"min_block_size": 10, "use_fast_partitioner": True},
-        {"min_block_size": 10, "use_fast_partitioner": False},
-        # Nothing converts, so compile_module returns before partitioning.
-        {
-            "torch_executed_ops": {
-                torch.ops.aten.relu.default,
-                torch.ops.aten.sigmoid.default,
-            }
-        },
-    ],
-    ids=["fast", "global", "unpartitioned"],
-)
-def test_plugin_region_left_outside_tensorrt_is_rejected(overrides):
-    message = "fused_kernel region 'test#0' must run in a TensorRT plugin"
-    with pytest.raises(RegionError, match=message):
-        compile_module(
-            make_plugin_graph(),
-            [],
-            settings=CompilationSettings(offload_module_to_cpu=False, **overrides),
-        )

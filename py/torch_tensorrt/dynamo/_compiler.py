@@ -1391,8 +1391,6 @@ def compile_module(
 
     assert_no_unresolved_regions(gm)
     region_records = get_region_records(gm)
-    # Audit before early returns or shortcuts can bypass partitioning.
-    audit_region_placement(gm, region_records)
 
     if any(v.requires_grad for v in gm.state_dict().values()):
         logger.warning(

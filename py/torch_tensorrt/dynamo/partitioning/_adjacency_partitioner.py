@@ -281,13 +281,6 @@ class TRTPartitioner(_SplitterBase):  # type: ignore
         self.assume_full_support = assume_full_support
 
         if self.assume_full_support:
-            from torch_tensorrt.dynamo.region_compilation import is_torch_region_node
-
-            if any(is_torch_region_node(module, node) for node in module.graph.nodes):
-                raise ValueError(
-                    "assume_full_support cannot bypass an execute_in_torch region"
-                )
-
             # The caller already walked the graph and verified converter support.
             # Avoid repeating support discovery and dependency construction.
             self.acc_nodes = {

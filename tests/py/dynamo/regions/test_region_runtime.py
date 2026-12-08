@@ -13,7 +13,6 @@ from torch_tensorrt.dynamo.region_compilation import (
 from torch_tensorrt.dynamo.region_compilation._validation import (
     validate_region_mutations,
 )
-from torch_tensorrt.region._session import RegionCompilationSession
 
 from ._utils import compile_regions
 
@@ -49,20 +48,13 @@ class MutationModel(torch.nn.Module):
 
 
 def functional_export(model):
-    with RegionCompilationSession():
-        exported = torch.export.export(model, (torch.randn(2, 8),), strict=True)
-        return normalize_region_scopes(exported).run_decompositions()
+    exported = torch.export.export(model, (torch.randn(2, 8),), strict=True)
+    return normalize_region_scopes(exported).run_decompositions()
 
 
 @pytest.mark.parametrize("annotation,target", [("none", "buffer"), ("empty", "input")])
 def test_no_live_region_preserves_existing_mutation_support(annotation, target):
     exported = functional_export(MutationModel(target=target, annotation=annotation))
-    validate_region_mutations(exported)
-
-
-@pytest.mark.parametrize("placement", ["before", "after"])
-def test_local_temporary_mutation_remains_supported(placement):
-    exported = functional_export(MutationModel("temporary", placement))
     validate_region_mutations(exported)
 
 

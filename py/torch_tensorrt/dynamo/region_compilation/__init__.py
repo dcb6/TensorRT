@@ -34,6 +34,7 @@ from ._types import (
     validate_region_settings,
 )
 from ._validation import (
+    TRACED_MODEL,
     validate_eval_mode,
     validate_model_mode,
     validate_region_mutations,

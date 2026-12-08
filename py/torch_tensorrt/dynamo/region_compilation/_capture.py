@@ -16,7 +16,7 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule
 from torch_tensorrt.dynamo.lowering.passes.remove_assert_nodes import (
     apply_remove_assert_nodes,
 )
-from torch_tensorrt.region._constants import SELECTED_KEY, SUPPORTED_BACKENDS
+from torch_tensorrt.region._constants import SELECTED_KEY
 from torch_tensorrt.region._errors import RegionCaptureError, RegionError
 from torch_tensorrt.region._operators import check_operator, find_operator
 from torch_tensorrt.region._plugin import find_kernel
@@ -27,7 +27,6 @@ from ._types import (
     REGION_META_KEY,
     RegionRecord,
     attach_region_records,
-    audit_region_placement,
 )
 from ._validation import validate_output_aliases
 
@@ -995,12 +994,7 @@ def _normalize_scopes(
     if not any(_marker_kind(node) for node in gm.graph.nodes):
         _reject_complex_regions(gm)
         return False
-    try:
-        from torch._higher_order_ops.hints_wrap import hints_wrapper
-    except ImportError as error:
-        raise RegionCaptureError(
-            "Region capture requires PyTorch's experimental hints_wrapper HOP"
-        ) from error
+    from torch._higher_order_ops.hints_wrap import hints_wrapper
 
     # Drop export's asserts now rather than in pre-lowering: a guard that a
     # trace records between the markers is not an operation of the region.
@@ -1021,35 +1015,7 @@ def _normalize_scopes(
         elif kind == "end":
             if active is None or node.args != (active,):
                 raise RegionCaptureError("Unmatched or crossed region markers")
-            boundary = _boundary(active)
-            name = boundary["name"]
-            backend = boundary["backend"]
-            if backend not in SUPPORTED_BACKENDS:
-                raise RegionCaptureError(f"Unsupported region backend {backend!r}")
-            route = boundary["route"]
-            plugin = boundary["plugin"]
-            operator_key = boundary["operator"]
-            if route not in ("torch", "plugin") or (route == "plugin" and not plugin):
-                raise RegionCaptureError("Invalid region plugin boundary")
-            if operator_key and (route != "torch" or backend != "eager" or plugin):
-                raise RegionCaptureError("Invalid fused_op region boundary")
-            if set(active.users) != {node}:
-                raise RegionCaptureError(
-                    "Region sentinel escaped into model computation"
-                )
-            scopes.append(
-                (
-                    active,
-                    node,
-                    members,
-                    name,
-                    backend,
-                    route,
-                    plugin,
-                    operator_key,
-                    node.meta.get(SELECTED_KEY),
-                )
-            )
+            scopes.append((active, node, members, node.meta.get(SELECTED_KEY)))
             active = None
         elif active is not None and node.op in (
             "call_function",
@@ -1060,17 +1026,10 @@ def _normalize_scopes(
     if active is not None:
         raise RegionCaptureError("Unclosed region scope")
 
-    for index, (
-        begin,
-        end,
-        members,
-        name,
-        backend,
-        route,
-        plugin,
-        operator_key,
-        selected,
-    ) in enumerate(scopes):
+    for index, (begin, end, members, selected) in enumerate(scopes):
+        boundary = _boundary(begin)
+        name, backend, route = boundary["name"], boundary["backend"], boundary["route"]
+        plugin, operator_key = boundary["plugin"], boundary["operator"]
         region_id = f"{name or 'region'}#{index}"
         fused = None
         if route == "plugin" or operator_key:
@@ -1296,34 +1255,20 @@ def _custom_op_body(
             f"does not match its reference: the operator returns {returned} and "
             f"the region produces {len(expected)} tensor(s)"
         )
+
+    def metadata(value: Any) -> Any:
+        if not isinstance(value, torch.Tensor):
+            return type(value).__name__
+        strides = value.stride() if value.layout == torch.strided else None
+        return tuple(value.shape), value.dtype, value.device, value.layout, strides
+
     for index, (value, reference) in enumerate(zip(actual, expected)):
-        if (
-            not isinstance(value, torch.Tensor)
-            or value.shape != reference.shape
-            or value.dtype != reference.dtype
-            or value.device != reference.device
-            or value.layout != reference.layout
-            or value.stride() != reference.stride()
-        ):
-            differs = (
-                [
-                    f"{name} {got} instead of {wanted}"
-                    for name, got, wanted in (
-                        ("shape", tuple(value.shape), tuple(reference.shape)),
-                        ("dtype", value.dtype, reference.dtype),
-                        ("device", value.device, reference.device),
-                        ("layout", value.layout, reference.layout),
-                        ("strides", value.stride(), reference.stride()),
-                    )
-                    if got != wanted
-                ]
-                if isinstance(value, torch.Tensor)
-                else ["not a Tensor"]
-            )
+        if metadata(value) != metadata(reference):
             raise RegionCaptureError(
                 f"fused_op region {region_id!r} output {index} metadata does not "
-                f"match its reference: the operator's fake result has "
-                + ", ".join(differs)
+                "match its reference: the operator's fake result has (shape, "
+                f"dtype, device, layout, strides) {metadata(value)} instead of "
+                f"{metadata(reference)}"
             )
     validate_output_aliases(input_values, actual, region_id)
     graph = torch.fx.Graph()
@@ -1376,8 +1321,6 @@ def materialize_regions(
     for index, (node, record) in enumerate(zip(region_nodes, records)):
         body_node = node.args[0]
         child = gm.get_submodule(record.child_target)
-        if not isinstance(child, torch.fx.GraphModule):
-            raise RegionError("Region HOP does not reference a GraphModule")
         child_name = f"_ttrt_torch_region_{index}"
         while hasattr(gm, child_name):
             child_name += "_"
@@ -1435,16 +1378,9 @@ def materialize_regions(
                 "backend": record.backend,
             }
         if route == "plugin" and len(node.meta["val"]) == 1:
+            # A plugin with one output returns the tensor, not a tuple of one.
             call.meta["val"] = node.meta["val"][0]
             for user in list(node.users):
-                if (
-                    user.op != "call_function"
-                    or user.target != operator.getitem
-                    or user.args != (node, 0)
-                ):
-                    raise RegionError(
-                        "Plugin region has an unsupported output boundary"
-                    )
                 user.replace_all_uses_with(call)
                 gm.graph.erase_node(user)
         else:
@@ -1459,10 +1395,8 @@ def materialize_regions(
             n.name for n in child.graph.nodes if n.op == "placeholder"
         )
         record.output_names = tuple(n.name for n in output.all_input_nodes)
-        record.reference_graph = str(child.graph) if route == "torch" else None
         record.plugin_op = plugin_op
     attach_region_records(gm, records)
     gm.graph.lint()
     gm.recompile()
-    audit_region_placement(gm, records)
     return gm

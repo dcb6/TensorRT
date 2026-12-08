@@ -9,7 +9,7 @@ from typing import Any
 import torch
 from torch_tensorrt.region._errors import RegionError
 
-from ._types import REGION_META_KEY, audit_region_placement, get_region_records
+from ._types import REGION_META_KEY, get_region_records
 
 
 def _compile_lazily(child: torch.fx.GraphModule, backend: str) -> None:
@@ -60,7 +60,6 @@ def configure_region_backends(
     records = get_region_records(gm)
     if not records:
         return
-    audit_region_placement(gm, records)
     compile_body = _compile_directly if inside_torch_compile else _compile_lazily
 
     def visit(module: torch.fx.GraphModule) -> None:

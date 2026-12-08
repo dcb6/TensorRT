@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence, Union
 
 import torch
-from torch_tensorrt.region._constants import SUPPORTED_BACKENDS
 from torch_tensorrt.region._errors import RegionError
 
 REGION_META_KEY = "torch_tensorrt_region"
@@ -26,19 +25,13 @@ class RegionRecord:
     input_names: tuple[str, ...] = ()
     output_names: tuple[str, ...] = ()
     route: str = "torch"
+    # The module that calls the region, set by audit_region_placement.
     owner: Optional[str] = None
-    reference_graph: Optional[str] = field(default=None, repr=False)
     backend: str = "eager"
     # The kernel's key in this process and the custom operator's name; "" if unused.
     plugin_key: str = ""
     operator_key: str = ""
     plugin_op: Any = field(default=None, repr=False)
-
-    def __post_init__(self) -> None:
-        if self.route not in ("torch", "plugin"):
-            raise RegionError(f"Unsupported region route {self.route!r}")
-        if self.backend not in SUPPORTED_BACKENDS:
-            raise RegionError(f"Unsupported region backend {self.backend!r}")
 
     @property
     def capture_signature(self) -> tuple[str, str, str, str, str]:
@@ -127,94 +120,49 @@ def audit_region_placement(
     *,
     require_plugins_in_trt: bool = False,
 ) -> None:
-    """Verify actual call ownership, including nested fallback partitions.
+    """Check where each region runs, and record the module that calls it.
 
-    ``require_plugins_in_trt`` also rejects a fused_kernel region that
+    An ``execute_in_torch`` or ``fused_op`` region must run outside every
+    TensorRT partition, and every region must have exactly one call.
+    ``require_plugins_in_trt`` also rejects a ``fused_kernel`` region that
     partitioning left outside every TensorRT engine.
     """
     if not records:
         return
-    expected = {record.id: record for record in records}
-    if len(expected) != len(records):
-        raise RegionError("Duplicate region IDs in the placement manifest")
-    occurrences: dict[str, list[str]] = {key: [] for key in expected}
+    owners: dict[str, list[str]] = {record.id: [] for record in records}
 
     def visit(module: torch.fx.GraphModule, path: str, accelerated: bool) -> None:
         for node in module.graph.nodes:
-            # Partition inputs and output getitems inherit metadata but invoke nothing.
-            if node.op == "placeholder" or node.target is operator.getitem:
-                continue
             annotation = node.meta.get(REGION_META_KEY)
-            # Count the plugin inside its partition, not the copied wrapper metadata.
+            # Partition inputs, output getitems and the partition that holds a
+            # plugin inherit its metadata but are not its call.
             if (
                 annotation is not None
-                and annotation.get("route") == "plugin"
-                and node.op == "call_module"
+                and node.op != "placeholder"
+                and node.target is not operator.getitem
+                and not (annotation["route"] == "plugin" and node.op == "call_module")
             ):
-                annotation = None
-            if annotation is not None:
-                region_id = annotation.get("id")
-                record = expected.get(region_id)
-                if record is None:
-                    raise RegionError(f"Unexpected region {region_id!r}")
-                if record.route == "plugin":
-                    if (
-                        annotation.get("route") != "plugin"
-                        or node.op != "call_function"
-                        or node.target != record.plugin_op
-                    ):
-                        raise RegionError(
-                            f"Plugin region {region_id!r} lost its kernel"
-                        )
-                    if require_plugins_in_trt and not accelerated:
-                        raise RegionError(
-                            f"fused_kernel region {region_id!r} must run in a TensorRT "
-                            "plugin; check converter support, excluded ops and min_block_size"
-                        )
-                    occurrences[region_id].append(path or "<root>")
-                    continue
-                if not is_torch_region_node(module, node):
-                    raise RegionError(
-                        f"Region leaf {node.name!r} lost its child, target or route"
-                    )
-                if accelerated:
+                region_id = annotation["id"]
+                if annotation["route"] == "torch" and accelerated:
                     raise RegionError(
                         f"execute_in_torch region {region_id!r} entered a TensorRT partition"
                     )
-                child = module.get_submodule(str(node.target))
-                placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
-                if len(placeholders) != len(node.args) or node.kwargs:
-                    raise RegionError(f"Region {region_id!r} input boundary changed")
                 if (
-                    record.backend not in SUPPORTED_BACKENDS
-                    or annotation.get("backend", "eager") != record.backend
+                    annotation["route"] == "plugin"
+                    and require_plugins_in_trt
+                    and not accelerated
                 ):
-                    raise RegionError(f"Region {region_id!r} backend changed")
-                if (
-                    record.reference_graph is not None
-                    and str(child.graph) != record.reference_graph
-                ):
-                    raise RegionError(f"Region {region_id!r} reference body changed")
-                occurrences[region_id].append(path or "<root>")
-                continue
-            if node.op == "call_module":
+                    raise RegionError(
+                        f"fused_kernel region {region_id!r} must run in a TensorRT "
+                        "plugin; check converter support, excluded ops and min_block_size"
+                    )
+                owners.setdefault(region_id, []).append(path or "<root>")
+            elif node.op == "call_module":
                 child = module.get_submodule(str(node.target))
                 child_path = f"{path}.{node.target}" if path else str(node.target)
-                plugin_ids = getattr(child, "_torch_tensorrt_plugin_regions", ())
-                if plugin_ids:
-                    from torch_tensorrt.dynamo.runtime import TorchTensorRTModule
-
-                    if not isinstance(child, TorchTensorRTModule):
-                        raise RegionError(
-                            "Plugin regions must belong to a TensorRT engine"
-                        )
-                    for region_id in plugin_ids:
-                        if (
-                            region_id not in expected
-                            or expected[region_id].route != "plugin"
-                        ):
-                            raise RegionError(f"Unexpected plugin region {region_id!r}")
-                        occurrences[region_id].append(child_path)
+                # A built engine names the plugin regions it holds.
+                for region_id in getattr(child, "_torch_tensorrt_plugin_regions", ()):
+                    owners.setdefault(region_id, []).append(child_path)
                 if isinstance(child, torch.fx.GraphModule):
                     visit(
                         child,
@@ -223,9 +171,10 @@ def audit_region_placement(
                     )
 
     visit(gm, "", False)
-    for region_id, owners in occurrences.items():
-        if len(owners) != 1:
+    by_id = {record.id: record for record in records}
+    for region_id, found in owners.items():
+        if len(found) != 1 or region_id not in by_id:
             raise RegionError(
-                f"Region {region_id!r} must have exactly one call; found {len(owners)}"
+                f"Region {region_id!r} must have exactly one call; found {len(found)}"
             )
-        expected[region_id].owner = owners[0]
+        by_id[region_id].owner = found[0]

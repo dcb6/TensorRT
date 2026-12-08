@@ -141,7 +141,6 @@ def _trace_with_regions(
         resolve_rules,
         validate_model_mode,
     )
-    from torch_tensorrt.region._session import current_session
 
     rules = options.get("regions")
     trace_options = {key: value for key, value in options.items() if key != "regions"}
@@ -152,33 +151,9 @@ def _trace_with_regions(
         trace_options["undecomposed"] = True
         # A rule that replaces a module call binds its tensors by call order.
         trace_options["preserve_module_call_signature"] = replaced
-    session = current_session()
-    if session is not None:
-        # The model says more about its mode than the program traced from it.
-        session.traced_model = module
-    try:
-        exp_program = dynamo_trace(
-            module, arg_inputs, kwarg_inputs=kwarg_inputs, **trace_options
-        )
-    except Exception as error:
-        if not trace_options.get("preserve_module_call_signature"):
-            raise
-        # The record of the calls may be what failed, for example for a module
-        # called with different argument layouts: trace again without it. If
-        # the model cannot be traced at all, this raises the reason.
-        trace_options["preserve_module_call_signature"] = ()
-        exp_program = dynamo_trace(
-            module, arg_inputs, kwarg_inputs=kwarg_inputs, **trace_options
-        )
-        reason = f"{type(error).__name__}: {str(error).splitlines()[0] if str(error) else ''}"
-        logger.warning(
-            "torch.export could not record how the modules selected by "
-            "regions= are called (%s). Rules that bind several tensors by "
-            "position, or replace a module that returns several, will fail.",
-            reason,
-        )
-        if session is not None:
-            session.call_record_failure = reason
+    exp_program = dynamo_trace(
+        module, arg_inputs, kwarg_inputs=kwarg_inputs, **trace_options
+    )
     return exp_program, rules
 
 
@@ -326,24 +301,26 @@ def compile(
             kwarg_inputs, disable_memory_format_check=True
         )
 
-        from torch_tensorrt.region._session import RegionCompilationSession
+        from torch_tensorrt.dynamo.region_compilation import TRACED_MODEL
 
-        # The session explains capture failures of this compilation's trace.
-        with RegionCompilationSession():
-            if module_type == _ModuleType.ep:
-                exp_program = module
-            else:
-                exp_program, rules = _trace_with_regions(
-                    module, torchtrt_arg_inputs, torchtrt_kwarg_inputs, kwargs
-                )
-                if rules:
-                    compiler_kwargs = {**compiler_kwargs, "regions": rules}
+        if module_type == _ModuleType.ep:
+            exp_program = module
+        else:
+            exp_program, rules = _trace_with_regions(
+                module, torchtrt_arg_inputs, torchtrt_kwarg_inputs, kwargs
+            )
+            if rules:
+                compiler_kwargs = {**compiler_kwargs, "regions": rules}
+        # Regions require eval mode, which the model says better than its trace.
+        token = TRACED_MODEL.set(None if module_type == _ModuleType.ep else module)
+        try:
             trt_graph_module = dynamo_compile(
                 exp_program,
                 arg_inputs=torchtrt_arg_inputs,
-                kwarg_inputs=torchtrt_kwarg_inputs,
                 **compiler_kwargs,
             )
+        finally:
+            TRACED_MODEL.reset(token)
         return trt_graph_module
     elif target_ir == _IRType.torch_compile:
         _reject_enabled_precisions_for_dynamo(enabled_precisions)

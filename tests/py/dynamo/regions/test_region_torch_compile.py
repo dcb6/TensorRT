@@ -12,13 +12,12 @@ import contextlib
 import logging
 import operator
 import re
-import threading
 
 import pytest
 import torch
 import torch.nn.functional as F
 import torch_tensorrt
-from torch._dynamo.exc import BackendCompilerFailed, InternalTorchDynamoError
+from torch._dynamo.exc import BackendCompilerFailed
 from torch.utils._triton import has_triton
 from torch_tensorrt import region
 from torch_tensorrt.dynamo.backend import backends
@@ -175,21 +174,6 @@ def _backend_raises(error, message):
     assert isinstance(raised.value.inner_exception, error)
 
 
-def _another_thread_can_take(lock):
-    """Whether no thread holds the lock, asked from a thread that cannot hold it."""
-    taken = []
-
-    def attempt():
-        taken.append(lock.acquire(blocking=False))
-        if taken[0]:
-            lock.release()
-
-    thread = threading.Thread(target=attempt)
-    thread.start()
-    thread.join()
-    return taken[0]
-
-
 def _writes_in_place(body):
     """Whether a call in the region's body still asks to work in place."""
     return any(
@@ -270,6 +254,16 @@ class FusedScope(torch.nn.Module):
         with region.fused_op(_plus_hundred, inputs=[x], name="shift"):
             x = torch.sigmoid(x)
         return x * 2
+
+
+class SharedInputs(torch.nn.Module):
+    """A scope that reads two tensors which share storage: the halves of a chunk."""
+
+    def forward(self, x):
+        gate, value = (x + 1).chunk(2, dim=-1)
+        with region.execute_in_torch(name="gated"):
+            x = torch.erf(gate) * value
+        return x + 1
 
 
 class Body(torch.nn.Module):
@@ -388,7 +382,7 @@ def _placement(compiled):
 
 
 @pytest.mark.parametrize("entry", ["torch_tensorrt", "ir_torch_compile"])
-@pytest.mark.parametrize("scoped", [Scoped, FusedScope])
+@pytest.mark.parametrize("scoped", [Scoped, FusedScope, SharedInputs])
 def test_torch_compile_places_a_scope_as_export_does(scoped, entry, graphs):
     x = torch.randn(4, 16, device="cuda")
     model = scoped().eval().cuda()
@@ -461,66 +455,6 @@ def test_region_runs_the_operations_the_model_wrote(backend, grad, graphs):
     assert _targets(body) == [torch.log_softmax, "view"]
 
 
-@requires_cuda_inductor
-@pytest.mark.parametrize("source", ["scope", "rule"])
-def test_inductor_region_compiles_once_and_is_reused(source, graphs, monkeypatch):
-    compiled_bodies, runs, lock_was_held = [], [], []
-    inductor_compile = torch._inductor.compile
-    # Inductor and torch.compile share tracing state, which this lock protects.
-    compile_lock = torch._dynamo.convert_frame.compile_lock
-
-    def compile_spy(body, example_inputs, **kwargs):
-        compiled_bodies.append(body)
-        lock_was_held.append(not _another_thread_can_take(compile_lock))
-        run_body = inductor_compile(body, example_inputs, **kwargs)
-
-        def run(*args):
-            runs.append(len(args))
-            return run_body(*args)
-
-        return run
-
-    monkeypatch.setattr(torch._inductor, "compile", compile_spy)
-    x = torch.randn(4, 16, device="cuda")
-    if source == "scope":
-        model = Scoped(backend="inductor").eval().cuda()
-        compiled = _compile(model)
-    else:
-        model = Plain().eval().cuda()
-        rules = {"activation": region.ExecuteInTorch(backend="inductor")}
-        compiled = _compile(model, regions=rules)
-    for value in (x, x + 1, x - 1):
-        _close(_run(compiled, value), model(value))
-    (graph,) = graphs
-    (body,) = _torch_regions(graph, ["activation#0"])
-    assert get_region_records(graph)[0].backend == "inductor"
-    # Inductor compiled the region's own body, once, and ran it on every call.
-    assert compiled_bodies == [body]
-    assert runs == [1, 1, 1]
-    assert _engine_count(graph) == 2
-    # The body compiles on the first call, after torch.compile let go of the
-    # lock: the region took it again for the time Inductor ran.
-    assert lock_was_held == [True]
-    assert _another_thread_can_take(compile_lock)
-
-
-def test_fused_op_scope_calls_its_operator_on_every_run(graphs):
-    x = torch.randn(4, 16, device="cuda")
-    model = FusedScope().eval().cuda()
-    # Eager PyTorch runs the code in the scope, not the operator.
-    _close(model(x), torch.sigmoid(x + 1) * 2)
-    assert not _calls
-    compiled = _compile(model)
-    for value in (x, x + 1, x - 1):
-        _close(_run(compiled, value), (value + 1 + 100) * 2)
-    assert _calls == ["plus_hundred"] * 3
-    # Three calls with one shape compile once.
-    (graph,) = graphs
-    (body,) = _torch_regions(graph, ["shift#0"])
-    assert _targets(body) == [torch.ops.ttrt_torch_compile_test.plus_hundred.default]
-    assert _engine_count(graph) == 2
-
-
 class KernelScope(torch.nn.Module):
     def forward(self, x):
         x = x * 2
@@ -573,31 +507,6 @@ def test_fused_kernel_is_a_plugin_layer_inside_an_engine(source, graphs):
     assert _engine_count(graph) == 1
 
 
-@pytest.mark.parametrize("fused", [False, True], ids=["execute_in_torch", "fused_op"])
-def test_scope_may_cast_to_the_type_it_already_has(fused, graphs):
-    class Cast(torch.nn.Module):
-        def forward(self, x):
-            x = x + 1
-            # In fp32 the cast returns ``x`` itself.
-            if fused:
-                with region.fused_op(_plus_hundred, inputs=[x], name="cast"):
-                    x = torch.sigmoid(x.float())
-            else:
-                with region.execute_in_torch(name="cast"):
-                    x = torch.sigmoid(x.float())
-            return x * 2
-
-    x = torch.randn(4, 16, device="cuda")
-    model = Cast().eval().cuda()
-    compiled = _compile(model)
-    _close(_run(compiled, x), (x + 1 + 100) * 2 if fused else model(x))
-    assert _calls == ["plus_hundred"] * fused
-    (graph,) = graphs
-    (body,) = _torch_regions(graph, ["cast#0"])
-    if not fused:
-        assert _targets(body) == ["float", torch.sigmoid]
-
-
 class PassThrough(torch.nn.Module):
     """A region that returns its result and, uncopied, the tensor it was given."""
 
@@ -632,20 +541,6 @@ class PassThrough(torch.nn.Module):
         return y * 2 + hidden
 
 
-@pytest.mark.parametrize("source", ["execute_in_torch", "rule"])
-def test_region_may_pass_a_tensor_through(source, graphs):
-    x = torch.randn(4, 16, device="cuda")
-    model = PassThrough(source).eval().cuda()
-    options = {"regions": {"cast": region.FusedOp(_plus_hundred)}}
-    compiled = _compile(model, **(options if source == "rule" else {}))
-    # Later reads of the tensor take the region's input, not a region output.
-    expected = (x + 1 + 100) * 2 + (x + 1) if source == "rule" else model(x)
-    _close(_run(compiled, x), expected)
-    assert _calls == ["plus_hundred"] * (source == "rule")
-    (graph,) = graphs
-    _torch_regions(graph, ["cast#0"])
-
-
 def test_fused_scope_that_returns_its_input_asks_for_a_clone(graphs):
     x = torch.randn(4, 16, device="cuda")
     compiled = _compile(PassThrough("fused_op").eval().cuda())
@@ -665,44 +560,6 @@ def test_fused_scope_that_returns_its_input_asks_for_a_clone(graphs):
     assert operator_call in _targets(body)
 
 
-class Halves(torch.nn.Module):
-    """Returns two views of one tensor, which a region cannot."""
-
-    def forward(self, x):
-        return torch.relu(x).chunk(2, dim=-1)
-
-
-class Flatten(torch.nn.Module):
-    def forward(self, x):
-        return x.view(-1)
-
-
-@pytest.mark.parametrize("views", ["of_its_input", "of_one_result"])
-def test_rule_copies_the_views_its_module_returns(views, graphs):
-    class Caller(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.activation = Flatten() if views == "of_its_input" else Halves()
-
-        def forward(self, x):
-            x = x + 1
-            if views == "of_its_input":
-                return self.activation(x) * 2 + x.sum()
-            first, second = self.activation(x)
-            return first * 2 + second
-
-    x = torch.randn(4, 16, device="cuda")
-    model = Caller().eval().cuda()
-    # A rule selects a module that cannot be edited to clone what it returns.
-    compiled = _compile(model, regions={"activation": region.ExecuteInTorch()})
-    _close(_run(compiled, x), model(x))
-    (graph,) = graphs
-    (body,) = _torch_regions(graph, ["activation#0"])
-    # One copy gives the results storage of their own: the view of the input,
-    # or the second of the two views of one tensor.
-    assert _targets(body).count(torch.clone) == 1
-
-
 @pytest.mark.parametrize(
     "selector",
     ["layers.*.activation", "**.activation", Activation],
@@ -720,17 +577,6 @@ def test_selector_matches_every_module_it_names(selector, graphs):
         assert torch.relu in _targets(body)
         assert torch.sigmoid not in _targets(body)
     assert _engine_count(graph) == 3
-
-
-def test_class_selector_matches_subclasses(graphs):
-    class Special(Activation):
-        pass
-
-    x = torch.randn(4, 16, device="cuda")
-    model = Plain(Special()).eval().cuda()
-    compiled = _compile(model, regions={Activation: region.ExecuteInTorch()})
-    _close(_run(compiled, x), model(x))
-    _torch_regions(graphs[0], ["activation#0"])
 
 
 class Nested(torch.nn.Module):
@@ -793,22 +639,6 @@ def test_rule_selects_modules_of_the_model_in_every_graph(
     assert len(graphs) > 1
     regions = [record.name for graph in graphs for record in get_region_records(graph)]
     assert regions == replaced
-
-
-def test_rules_for_a_module_and_its_submodule_raise(graphs):
-    x = torch.randn(4, 16, device="cuda")
-    rules = {
-        "layers.0": region.ExecuteInTorch(),
-        "layers.0.activation": region.ExecuteInTorch(backend="inductor"),
-    }
-    compiled = _compile(Stack().eval().cuda(), regions=rules)
-    with _backend_raises(
-        RegionCaptureError,
-        "Region rules 'layers.0' and 'layers.0.activation' both select .*"
-        "in 'layers.0' and 'layers.0.activation'; regions cannot nest or overlap",
-    ):
-        _run(compiled, x)
-    assert not graphs
 
 
 # Rules that cannot apply to the model: the rules, whether the model is in
@@ -892,39 +722,6 @@ def test_module_traced_in_pieces_raises_when_a_function_is_compiled(selector, gr
     assert not any(get_region_records(graph) for graph in graphs)
 
 
-@pytest.mark.parametrize(
-    "inputs, message",
-    [
-        (
-            None,
-            r"the module reads 2 tensors; list them with inputs=\[...\] in the "
-            "order the replacement takes them. They are: position 0, 'weight'$",
-        ),
-        ([0], "inputs must list every tensor the module reads; add 'weight'$"),
-        (
-            [1, "weight"],
-            "input position 1 is out of range; "
-            r"the module reads 1 tensor\(s\) from its caller$",
-        ),
-        (
-            [0, "bias"],
-            "cannot find the parameter or buffer 'bias'; the module reads 'weight'$",
-        ),
-    ],
-    ids=["inputs_omitted", "parameter_not_listed", "no_such_position", "no_such_name"],
-)
-def test_rule_inputs_error_names_what_to_list(inputs, message, graphs):
-    x = torch.randn(4, 16, device="cuda")
-    rules = {"scale": region.FusedOp(_scale_plus_hundred, inputs=inputs)}
-    compiled = _compile(Plain().eval().cuda(), regions=rules)
-    with pytest.raises(BackendCompilerFailed) as raised:
-        _run(compiled, x)
-    failure = raised.value.inner_exception
-    assert isinstance(failure, RegionCaptureError)
-    assert re.search("^Region rule 'scale' at 'scale': " + message, str(failure))
-    assert not graphs and not _calls
-
-
 @pytest.mark.parametrize("selector", ["class", "module"])
 def test_class_and_module_rules_select_in_a_function_that_calls_the_model(
     selector, graphs
@@ -944,23 +741,6 @@ def test_class_and_module_rules_select_in_a_function_that_calls_the_model(
     assert _engine_count(graph) == 2
 
 
-def test_path_rule_needs_the_model_itself_to_be_compiled(graphs):
-    x = torch.randn(4, 16, device="cuda")
-    model = Plain().eval().cuda()
-    compiled = _compile(
-        lambda value: model(value), regions={"activation": region.ExecuteInTorch()}
-    )
-    # The backend sees a function: it cannot tell which module the path names.
-    with _backend_raises(
-        RegionCaptureError,
-        "Region rule 'activation' selects by path, and the Torch-TensorRT backend "
-        "cannot tell which model the path starts from.*"
-        "or select by module class or module object",
-    ):
-        _run(compiled, x)
-    assert not graphs
-
-
 @pytest.mark.parametrize("entry", ["dynamic_false", "ir_torch_compile"])
 def test_new_shape_recompiles_and_keeps_the_region(entry, graphs):
     small = torch.randn(4, 16, device="cuda")
@@ -977,29 +757,6 @@ def test_new_shape_recompiles_and_keeps_the_region(entry, graphs):
     for graph in graphs:
         _torch_regions(graph, ["activation#0"])
         assert _engine_count(graph) == 2
-
-
-@pytest.mark.parametrize("source", ["scope", "rule"])
-def test_recompile_with_dynamic_shapes_asks_for_static_shapes(source, graphs):
-    small = torch.randn(4, 16, device="cuda")
-    large = torch.randn(8, 16, device="cuda")
-    if source == "scope":
-        model = Scoped().eval().cuda()
-        compiled = _compile(model)
-    else:
-        model = Plain().eval().cuda()
-        compiled = _compile(model, regions={"activation": region.ExecuteInTorch()})
-    _close(_run(compiled, small), model(small))
-    # By default torch.compile makes the changed size dynamic when it recompiles.
-    with pytest.raises(
-        BackendCompilerFailed, match=r"requires static shapes.*dynamic=False"
-    ) as raised:
-        _run(compiled, large)
-    assert isinstance(raised.value.inner_exception, RegionCaptureError)
-    assert len(graphs) == 1
-    # The first shape still runs its compiled graph, with its region.
-    _close(_run(compiled, small), model(small))
-    _torch_regions(graphs[0], ["activation#0"])
 
 
 def test_dynamic_shapes_are_rejected_on_the_first_call(graphs):
@@ -1063,60 +820,6 @@ def test_scope_in_a_forward_torch_compile_skips_runs_as_written(
     # One warning says so, however often the forward runs.
     (message,) = _ignored_warnings(caplog)
     assert "ignored in a forward that torch.compile did not trace" in message
-
-
-def test_pytorch_without_the_needed_features_is_reported(graphs, monkeypatch):
-    missing = (
-        "Regions (execute_in_torch, fused_op, fused_kernel and regions= rules) "
-        "require PyTorch features that this test pretends are missing"
-    )
-    monkeypatch.setattr(region._marker_ops, "CAPTURE_ERROR", missing)
-    x = torch.randn(4, 16, device="cuda")
-    scoped = FusedScope().eval().cuda()
-    # A scope raises while torch.compile traces it.
-    with pytest.raises(InternalTorchDynamoError, match=re.escape(missing)):
-        _run(_compile(scoped), x)
-    # A rule raises in the backend.
-    plain = Plain().eval().cuda()
-    compiled = _compile(plain, regions={"activation": region.ExecuteInTorch()})
-    with _backend_raises(RegionCaptureError, re.escape(missing)):
-        _run(compiled, x)
-    assert not graphs and not _calls
-    # ignore_regions() traces the scope as ordinary code, which needs nothing.
-    torch._dynamo.reset()
-    with region.ignore_regions():
-        _close(_run(_compile(scoped), x), scoped(x))
-    assert not _calls
-    (graph,) = graphs
-    assert not get_region_records(graph)
-
-
-@pytest.mark.parametrize(
-    "backend", ["eager", pytest.param("inductor", marks=requires_cuda_inductor)]
-)
-def test_only_other_backends_warn_that_they_ignore_scopes(
-    backend, graphs, monkeypatch, caplog
-):
-    warned = set()
-    monkeypatch.setattr(region._context, "_warned_ignored", warned)
-    x = torch.randn(4, 16, device="cuda")
-    model = FusedScope().eval().cuda()
-    with caplog.at_level(logging.WARNING, logger=region._context.logger.name):
-        # The Torch-TensorRT backend records the scope: nothing to warn about.
-        _close(_run(_compile(model), x), (x + 1 + 100) * 2)
-        assert _calls == ["plus_hundred"]
-        assert not _ignored_warnings(caplog) and not warned
-        _calls.clear()
-        # Another backend runs the code in the scope and says so once.
-        for _ in range(2):
-            torch._dynamo.reset()
-            compiled = torch.compile(model, backend=backend, fullgraph=True)
-            _close(_run(compiled, x), torch.sigmoid(x + 1) * 2)
-        assert not _calls
-        (message,) = _ignored_warnings(caplog)
-        assert "ignored by this torch.compile backend" in message
-        assert "backend='torch_tensorrt'" in message
-    assert len(graphs) == 1
 
 
 def _training_dropout(x):

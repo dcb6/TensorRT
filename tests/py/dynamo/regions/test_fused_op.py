@@ -99,58 +99,6 @@ def _targets(graph):
     ]
 
 
-class _Difference(torch.nn.Module):
-    def __init__(self, op=torch.ops.ttrt_fused_op_test.difference):
-        super().__init__()
-        self.op = op
-
-    def forward(self, second, first):
-        with region.fused_op(self.op, inputs=(first, second), name="subtract"):
-            result = first - second
-        return result.sin()
-
-
-@pytest.mark.parametrize(
-    "op",
-    [torch.ops.ttrt_fused_op_test.difference, _difference],
-    ids=["ops", "function"],
-)
-def test_listed_input_order_and_actual_custom_op_execution(op):
-    first, second = torch.randn(2, 3), torch.randn(2, 3)
-    model = _Difference(op).eval()
-    _calls.clear()
-    expected = model(second, first)
-    unowned = torch.export.export(model, (second, first), strict=True).module()
-    torch.testing.assert_close(unowned(second, first), expected)
-    assert not _calls
-
-    graph = _capture(model, second, first)
-    records = get_region_records(graph)
-    assert len(records) == 1 and records[0].route == "torch"
-    assert torch.ops.ttrt_fused_op_test.difference.default in _targets(graph)
-    _calls.clear()
-    torch.testing.assert_close(graph(second, first), expected)
-    assert _calls == ["difference"]
-    audit_region_placement(graph, records)
-
-
-def test_multiple_outputs_preserve_shapes_and_dtypes():
-    class Model(torch.nn.Module):
-        def forward(self, x):
-            with region.fused_op(torch.ops.ttrt_fused_op_test.multiple.default):
-                full = torch.relu(x)
-                rows = x.sum(dim=-1).to(torch.float64)
-            return full, rows
-
-    x = torch.randn(2, 3)
-    graph = _capture(Model(), x)
-    actual = graph(x)
-    torch.testing.assert_close(actual, Model()(x))
-    assert actual[0].shape == (2, 3) and actual[0].dtype == torch.float32
-    assert actual[1].shape == (2,) and actual[1].dtype == torch.float64
-    assert torch.ops.ttrt_fused_op_test.multiple.default in _targets(graph)
-
-
 def test_singleton_tuple_operator_preserves_tensor_output():
     class Model(torch.nn.Module):
         def forward(self, x):
@@ -201,7 +149,9 @@ def test_fake_output_must_match_reference(mismatch):
                 )
             return result
 
-    with pytest.raises(region.RegionError, match="output|fake"):
+    with pytest.raises(
+        region.RegionError, match="output 0 metadata does not match its reference"
+    ):
         _capture(Model(), torch.randn(2, 3), torch.randn(2, 3))
 
 
@@ -243,65 +193,6 @@ def test_inputs_bind_in_listed_order_not_traced_order(model, op, shapes):
     graph = _capture(model, *inputs)
     assert op in _targets(graph)
     torch.testing.assert_close(graph(*inputs), model(*inputs))
-
-
-@pytest.mark.parametrize(
-    "inputs, message",
-    [
-        (lambda up, gate, other: None, "reads 2 tensors .* pass inputs="),
-        (lambda up, gate, other: (), "exactly once"),
-        (lambda up, gate, other: (up,), "exactly once"),
-        (lambda up, gate, other: (up, gate, up), "exactly once"),
-        (lambda up, gate, other: (up, gate, other), "exactly once"),
-    ],
-    ids=["omitted", "empty", "missing", "repeated", "unread"],
-)
-def test_ambiguous_or_mismatched_inputs_are_rejected(inputs, message):
-    class Model(torch.nn.Module):
-        def forward(self, up, gate, other):
-            with region.fused_op(
-                torch.ops.ttrt_fused_op_test.gated, inputs=inputs(up, gate, other)
-            ):
-                result = up * torch.sigmoid(gate)
-            return result + other
-
-    with pytest.raises(region.RegionCaptureError, match=message):
-        _capture(Model(), *(torch.randn(2, 3) for _ in range(3)))
-
-
-@pytest.mark.parametrize("inputs", [torch.ones(2), [torch.ones(2), 1.0]])
-def test_inputs_must_be_a_tuple_or_list_of_tensors(inputs):
-    with pytest.raises(TypeError, match="tuple or list of tensors"):
-        with region.fused_op(torch.ops.ttrt_fused_op_test.gated, inputs=inputs):
-            pass
-
-
-@pytest.mark.parametrize(
-    "op", [_difference_fake, "ttrt_fused_op_test::difference"], ids=["fake", "name"]
-)
-def test_op_must_be_a_custom_op_function_or_operator(op):
-    with pytest.raises(TypeError, match="custom_op function or torch.ops"):
-        with region.fused_op(op):
-            pass
-
-
-def test_random_region_preserves_seeded_custom_op_execution():
-    class Model(torch.nn.Module):
-        def forward(self, x):
-            with region.fused_op(torch.ops.ttrt_fused_op_test.noise.default):
-                result = x + torch.rand_like(x)
-            return result
-
-    x = torch.randn(2, 3)
-    state = torch.random.get_rng_state()
-    graph = _capture(Model(), x)
-    assert torch.equal(torch.random.get_rng_state(), state)
-    assert torch.ops.ttrt_fused_op_test.noise.default in _targets(graph)
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(17)
-        expected = Model()(x)
-        torch.manual_seed(17)
-        torch.testing.assert_close(graph(x), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

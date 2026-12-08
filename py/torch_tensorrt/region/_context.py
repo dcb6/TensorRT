@@ -18,7 +18,6 @@ from ._rules import (
     check_name,
     check_operator_type,
 )
-from ._session import current_session
 
 logger = logging.getLogger(__name__)
 
@@ -176,15 +175,6 @@ def execute_in_torch(
 
 
 @torch._dynamo.assume_constant_result  # type: ignore[misc]
-def _expect_plugin(name: Optional[str]) -> None:
-    session = current_session()
-    if session is not None:
-        # Dynamo converts _remember_plugin's arguments before calling it. If
-        # that fails, this stays set and the session reports the scope's options.
-        session.pending_plugin = name or ""
-
-
-@torch._dynamo.assume_constant_result  # type: ignore[misc]
 def _remember_plugin(
     kernel: Callable[[], Any],
     signature: Optional[dict[str, str]],
@@ -196,9 +186,6 @@ def _remember_plugin(
 ) -> str:
     from ._plugin import prepare_plugin, remember_kernel
 
-    session = current_session()
-    if session is not None:
-        session.pending_plugin = None
     # Resolve the factory outside tracing: Dynamo cannot pass a raw JIT kernel.
     resolved = kernel()
     return remember_kernel(
@@ -282,7 +269,6 @@ def fused_kernel(
     if not _recording():
         yield
         return
-    _expect_plugin(name)
     key = _remember_plugin(
         kernel, signature, constexprs, grid, extra_args_fn, num_warps, num_stages
     )

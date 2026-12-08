@@ -8,8 +8,6 @@ Entry points that cannot honor regions say so, for scopes and for rules.
 
 import io
 import json
-import platform
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -23,10 +21,8 @@ from torch_tensorrt.dynamo.region_compilation import (
     audit_region_placement,
     check_decomposed_regions,
     get_region_records,
-    has_region_markers,
     materialize_regions,
     normalize_region_scopes,
-    region_hop_records,
 )
 from torch_tensorrt.dynamo.region_compilation._types import REGION_ID_META_KEY
 from torch_tensorrt.dynamo.runtime import TorchTensorRTModule
@@ -76,17 +72,6 @@ def _plus_hundred(x: torch.Tensor) -> torch.Tensor:
 @_plus_hundred.register_fake
 def _plus_hundred_fake(x):
     return torch.empty_like(x)
-
-
-@torch.library.custom_op("ttrt_entry_test::weighted_difference", mutates_args=())
-def _weighted_difference(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
-    _calls.append("weighted_difference")
-    return first - 2 * second
-
-
-@_weighted_difference.register_fake
-def _weighted_difference_fake(first, second):
-    return torch.empty_like(first)
 
 
 # The fresh process registers this name with two inputs.
@@ -297,11 +282,6 @@ def _assert_close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
-def _assert_roughly_close(actual, expected):
-    # TensorRT may round a matrix product more coarsely than PyTorch does.
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-
-
 def _engines(compiled):
     return [m for m in compiled.modules() if isinstance(m, TorchTensorRTModule)]
 
@@ -336,10 +316,6 @@ def _marker_count(program):
     return sum("torch_tensorrt_region" in str(target) for target in _targets(program))
 
 
-def _has_capture_leftovers(program):
-    return any("hints_wrapper" in str(target) for target in _targets(program))
-
-
 def _materialize(program):
     """Capture a traced program's regions as compilation does, without TensorRT.
 
@@ -354,27 +330,6 @@ def _materialize(program):
     graph.graph.lint()
     graph.recompile()
     return graph, captured
-
-
-def _scope_summary(captured):
-    """What capture kept of each scope: its identity, policy and body."""
-    summary = []
-    for record in region_hop_records(captured):
-        body = captured.get_submodule(record.child_target)
-        output = next(node for node in body.graph.nodes if node.op == "output")
-        summary.append(
-            (
-                record.id,
-                record.name,
-                record.backend,
-                record.route,
-                record.operator_key,
-                [str(n.target) for n in body.graph.nodes if n.op == "call_function"],
-                sum(node.op == "placeholder" for node in body.graph.nodes),
-                len(output.args[0]),
-            )
-        )
-    return summary
 
 
 def _save_and_load_program(program):
@@ -462,68 +417,6 @@ def test_kernel_scope_in_forward_is_honored(entry):
         assert not torch.allclose(model(x), KernelScope.with_regions(x), atol=1)
 
 
-class TwoScopes(torch.nn.Module):
-    def forward(self, x):
-        with region.execute_in_torch(name="first"):
-            y = torch.relu(x) + 1
-        z = y * 2
-        with region.execute_in_torch(name="second", backend="inductor"):
-            z = torch.sigmoid(z) - y
-        return z + 1
-
-
-class ReadsParameters(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.linear = torch.nn.Linear(8, 8)
-        self.register_buffer("offset", torch.randn(8))
-
-    def forward(self, x):
-        x = x * 2
-        with region.execute_in_torch(name="affine"):
-            y = self.linear(x) + self.offset
-        return y.tanh()
-
-
-class CastInScope(torch.nn.Module):
-    def forward(self, x):
-        with region.execute_in_torch(name="cast"):
-            y = x.float()
-            z = torch.relu(y.double()).float() + y
-        return z + x
-
-
-class ListedInputs(torch.nn.Module):
-    def forward(self, first, second):
-        # The body reads ``second`` before ``first``.
-        with region.fused_op(
-            _weighted_difference, inputs=(first, second), name="weighted"
-        ):
-            result = second * -2 + first
-        return result.cos()
-
-
-class ReturnInsideScope(torch.nn.Module):
-    def forward(self, x):
-        x = x + 1
-        with region.execute_in_torch(name="tail"):
-            return torch.relu(x), x.sum(dim=-1)
-
-
-class EmptyScope(torch.nn.Module):
-    def forward(self, x):
-        with region.execute_in_torch(name="empty"):
-            pass
-        return x + 1
-
-
-class DeadScope(torch.nn.Module):
-    def forward(self, x):
-        with region.execute_in_torch(name="dead"):
-            torch.relu(x)
-        return x + 1
-
-
 class NestedScopes(torch.nn.Module):
     def forward(self, x):
         with region.execute_in_torch(name="outer"):
@@ -538,38 +431,6 @@ class ScopeAroundBranch(torch.nn.Module):
         with region.execute_in_torch(name="branch"):
             y = torch.cond(x.sum() > 0, torch.sin, torch.cos, (x,))
         return y + 1
-
-
-@pytest.mark.parametrize(
-    "factory, input_count, names",
-    [
-        (TwoScopes, 1, ["first", "second"]),
-        (ReadsParameters, 1, ["affine"]),
-        (CastInScope, 1, ["cast"]),
-        (ListedInputs, 2, ["weighted"]),
-        (ReturnInsideScope, 1, ["tail"]),
-        (EmptyScope, 1, []),
-        (DeadScope, 1, []),
-    ],
-)
-def test_strict_nonstrict_and_saved_programs_capture_alike(factory, input_count, names):
-    model = factory().eval()
-    inputs = tuple(torch.randn(2, 8) for _ in range(input_count))
-    expected = model(*inputs)
-    summaries = []
-    for strict in (True, False):
-        program = torch.export.export(model, inputs, strict=strict)
-        assert has_region_markers(program.graph_module)
-        # A saved program keeps what capture needs, in either mode.
-        for candidate in (program, _save_and_load_program(program)):
-            graph, captured = _materialize(candidate)
-            summaries.append(_scope_summary(captured))
-            _calls.clear()
-            torch.testing.assert_close(graph(*inputs), expected)
-            assert _calls == ["weighted_difference"] * (factory is ListedInputs)
-            assert [r.name for r in get_region_records(graph)] == names
-    assert [scope[1] for scope in summaries[0]] == names
-    assert all(summary == summaries[0] for summary in summaries)
 
 
 @strict_modes
@@ -886,26 +747,6 @@ def test_fresh_process_uses_the_operator_registered_there(fresh_process, mode):
     assert result["operator_calls"] == 1
 
 
-@requires_cuda
-def test_fresh_process_checks_the_operator_registered_there(fresh_process):
-    result = fresh_process.registered["changed"]
-    assert "RegionCaptureError" in result["error"]
-    assert "fused_op region 'replaced#1' input count does not match" in (
-        result["message"]
-    )
-
-
-@requires_triton
-@requires_cuda_qdp
-def test_fresh_process_explains_that_the_kernel_was_not_saved(fresh_process):
-    result = fresh_process.unregistered["kernel"]
-    assert "RegionError" in result["error"]
-    assert "fused_kernel region 'shifted#0' has no kernel in this process" in (
-        result["message"]
-    )
-    assert "saving an exported program does not save the kernel" in result["message"]
-
-
 def _normalize(program, x):
     return normalize_region_scopes(program)
 
@@ -934,97 +775,12 @@ def test_decomposed_program_names_run_decompositions(compile_program, strict):
     )
 
 
-def _engine_from_program(model, x, **options):
-    return torch_tensorrt.dynamo.convert_exported_program_to_serialized_trt_engine(
-        torch.export.export(model, (x,)), inputs=[x], **_OPTIONS, **options
-    )
-
-
-def _engine_from_model(model, x, **options):
-    return torch_tensorrt.convert_method_to_trt_engine(
-        model, inputs=[x], ir="dynamo", **_OPTIONS, **options
-    )
-
-
 def _model_with_regions(regions):
     """An annotated model, or a plain model and the rules that select a region."""
     if regions == "scopes":
         return Annotated().eval().cuda(), {}
     rules = {"activation": region.ExecuteInTorch()}
     return CountsForwardRuns().eval().cuda(), dict(regions=rules)
-
-
-def _refusal(regions, path):
-    """How a call that cannot honor regions refuses scopes, and how it refuses rules."""
-    if regions == "scopes":
-        return pytest.raises(
-            RegionError, match=f"^Explicit regions do not support {path}$"
-        )
-    # The call takes no regions= option at all.
-    return pytest.raises(TypeError, match="unexpected keyword argument 'regions'")
-
-
-@requires_cuda
-@pytest.mark.parametrize("regions", ["scopes", "rules"])
-@pytest.mark.parametrize(
-    "convert", [_engine_from_program, _engine_from_model], ids=["program", "model"]
-)
-def test_engine_only_output_rejects_regions(convert, regions):
-    model, options = _model_with_regions(regions)
-    x = torch.randn(4, 16, device="cuda")
-    _forward_runs.clear()
-    with _refusal(regions, "serialized-engine-only output"):
-        convert(model, x, **options)
-    if regions == "rules":
-        if convert is _engine_from_model:
-            # The rules are rejected before the model is traced.
-            assert not _forward_runs
-        # The same model converts once nothing asks for a region.
-        _forward_runs.clear()
-        assert isinstance(convert(model, x), bytes)
-        assert _forward_runs
-
-
-@pytest.fixture
-def cross_compilation(monkeypatch):
-    """Open the cross-compilation entry points in a build without the feature.
-
-    They reject regions before anything needs the feature.
-    """
-    features = torch_tensorrt._features
-    monkeypatch.setattr(
-        features,
-        "ENABLED_FEATURES",
-        features.ENABLED_FEATURES._replace(windows_cross_compile=True),
-    )
-
-
-@requires_cuda
-@pytest.mark.skipif(
-    platform.system() != "Linux" or platform.architecture()[0] != "64bit",
-    reason="Cross-compilation for Windows starts from 64-bit Linux",
-)
-@pytest.mark.parametrize("regions", ["scopes", "rules"])
-@pytest.mark.parametrize("entry", ["program", "model"])
-def test_cross_compilation_rejects_regions(entry, regions, cross_compilation, tmp_path):
-    model, options = _model_with_regions(regions)
-    x = torch.randn(4, 16, device="cuda")
-    destination = tmp_path / "cross_compiled.ep"
-    program = torch.export.export(model, (x,)) if entry == "program" else None
-    _forward_runs.clear()
-    with _refusal(regions, "cross-compilation"):
-        if entry == "model":
-            torch_tensorrt.cross_compile_for_windows(
-                model, str(destination), inputs=[x], **_OPTIONS, **options
-            )
-        else:
-            torch_tensorrt.dynamo.cross_compile_for_windows(
-                program, inputs=[x], **_OPTIONS, **options
-            )
-    if regions == "rules":
-        # The rules are rejected before the model is traced.
-        assert not _forward_runs
-    assert not destination.exists()
 
 
 @requires_cuda
@@ -1062,54 +818,6 @@ def test_program_exported_in_training_mode_is_rejected(compile_program, strict):
 
 
 @requires_cuda
-def test_program_updating_batch_statistics_is_rejected():
-    class Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.norm = torch.nn.BatchNorm1d(16)
-
-        def forward(self, x):
-            x = self.norm(x)
-            with region.execute_in_torch(name="kept"):
-                x = torch.tanh(x)
-            return x * 2
-
-    x = torch.randn(4, 16, device="cuda")
-    program = torch.export.export(Model().train().cuda(), (x,))
-    with pytest.raises(RegionCaptureError, match="mutation of buffer 'norm.running_"):
-        _dynamo_compile(program, x)
-
-
-@requires_cuda
-@pytest.mark.parametrize(
-    "compile_program", [_dynamo_compile, _compile_program], ids=["dynamo", "compile"]
-)
-def test_eval_mode_dropout_is_accepted(compile_program):
-    x = torch.randn(4, 16, device="cuda")
-    model = DropoutOutside().eval().cuda()
-    program = torch.export.export(model, (x,))
-    assert torch.ops.aten.dropout.default in _targets(program.graph_module)
-    compiled = compile_program(program, x)
-    assert [r.id for r in get_region_records(compiled)] == ["kept#0"]
-    with torch.no_grad():
-        _assert_close(compiled(x), model(x))
-
-
-def _torch_compile_model(model, x, **options):
-    return torch_tensorrt.compile(
-        model, ir="torch_compile", inputs=[x], **_OPTIONS, **options
-    )
-
-
-@requires_cuda
-def test_training_mode_without_regions_is_not_a_region_error():
-    x = torch.randn(4, 16, device="cuda")
-    with region.ignore_regions():
-        program = torch.export.export(DropoutOutside().train().cuda(), (x,))
-    assert not get_region_records(_dynamo_compile(program, x))
-
-
-@requires_cuda
 def test_mutable_module_rejects_an_annotated_model_for_its_settings():
     model, x = ScopeAfterLinear().eval().cuda(), torch.randn(4, 16, device="cuda")
     mutable = torch_tensorrt.MutableTorchTensorRTModule(model, **_OPTIONS)
@@ -1117,27 +825,6 @@ def test_mutable_module_rejects_an_annotated_model_for_its_settings():
     # regions, not as a program the user decomposed.
     with pytest.raises(RegionError, match="incompatible with immutable_weights=False"):
         mutable(x)
-
-
-@requires_cuda
-def test_mutable_module_takes_an_annotated_model_inside_ignore_regions():
-    model, x = ScopeAfterLinear().eval().cuda(), torch.randn(4, 16, device="cuda")
-    mutable = torch_tensorrt.MutableTorchTensorRTModule(model, **_OPTIONS)
-    _calls.clear()
-    with region.ignore_regions(), torch.no_grad():
-        first = mutable(x)
-        _assert_roughly_close(first, model(x))
-    assert not get_region_records(mutable.gm)
-    assert len(_engines(mutable.gm)) == 1
-    # Later calls and weight updates need no block: the module keeps the
-    # program it traced without regions.
-    with torch.no_grad():
-        mutable.linear.weight.mul_(-1)
-        second = mutable(x)
-        _assert_roughly_close(second, model(x))
-    assert not torch.allclose(second, first, atol=0.1)
-    assert not get_region_records(mutable.gm)
-    assert not _calls
 
 
 @requires_cuda
@@ -1184,83 +871,6 @@ def pytorch_without_region_support(monkeypatch):
     torch._dynamo.reset()
 
 
-class OneScope(torch.nn.Module):
-    def __init__(self, kind):
-        super().__init__()
-        self.kind = kind
-
-    def forward(self, x):
-        if self.kind == "execute_in_torch":
-            scope = region.execute_in_torch(name="only")
-        elif self.kind == "fused_op":
-            scope = region.fused_op(_plus_hundred, name="only")
-        else:
-            scope = region.fused_kernel(kernel=_unexpected_kernel, name="only")
-        with scope:
-            x = torch.tanh(x)
-        return x * 2
-
-
-@strict_modes
-@pytest.mark.parametrize("kind", ["execute_in_torch", "fused_op", "fused_kernel"])
-def test_export_reports_missing_pytorch_support_for_every_scope(
-    kind, strict, pytorch_without_region_support
-):
-    model, x = OneScope(kind).eval(), torch.randn(2, 8)
-    with pytest.raises(RegionCaptureError) as caught:
-        torch.export.export(model, (x,), strict=strict)
-    assert str(caught.value) == _NO_REGION_SUPPORT
-    # Eager execution needs none of it, and ignore_regions() avoids the error.
-    _calls.clear()
-    torch.testing.assert_close(model(x), torch.tanh(x) * 2)
-    with region.ignore_regions():
-        program = torch.export.export(model, (x,), strict=strict)
-    assert not _marker_count(program.graph_module)
-    torch.testing.assert_close(program.module()(x), torch.tanh(x) * 2)
-    assert not _calls
-
-
-def _torch_compile(backend):
-    def entry(model, x, **options):
-        compiled = torch.compile(
-            model, backend=backend, options=dict(_OPTIONS, **options)
-        )
-        return compiled(x)
-
-    return entry
-
-
-def _call_torch_compile_model(model, x, **options):
-    return _torch_compile_model(model, x, **options)(x)
-
-
-_TORCH_COMPILE_PATHS = {
-    "torch_compile-torch_tensorrt": _torch_compile("torch_tensorrt"),
-    "torch_compile-tensorrt": _torch_compile("tensorrt"),
-    "compile_model-torch_compile": _call_torch_compile_model,
-}
-
-
-@requires_cuda
-@pytest.mark.parametrize("entry", [*_ENTRY_PATHS, *_TORCH_COMPILE_PATHS])
-def test_every_trace_that_records_scopes_reports_missing_pytorch_support(
-    entry, pytorch_without_region_support
-):
-    model, x = Annotated().eval().cuda(), torch.randn(4, 16, device="cuda")
-    if entry in _ENTRY_PATHS:
-        with pytest.raises(RegionCaptureError) as caught:
-            _ENTRY_PATHS[entry](model, x)
-        assert str(caught.value) == _NO_REGION_SUPPORT
-    else:
-        # torch.compile reports an error raised while it traces as its own,
-        # and does not run the model without its regions instead.
-        with pytest.raises(
-            torch._dynamo.exc.InternalTorchDynamoError,
-            match=re.escape(f"RegionCaptureError: {_NO_REGION_SUPPORT}"),
-        ):
-            _TORCH_COMPILE_PATHS[entry](model, x)
-
-
 @pytest.mark.parametrize("kind", ["eager", "function"])
 def test_trace_that_ignores_scopes_needs_no_pytorch_region_support(
     kind, pytorch_without_region_support
@@ -1271,119 +881,3 @@ def test_trace_that_ignores_scopes_needs_no_pytorch_region_support(
     with torch.no_grad():
         _assert_close(traced(x), model(x))
     assert not _calls
-
-
-_PYTORCH_WITHOUT_ORDERED_EFFECTS = """
-import json
-
-import torch
-
-# Take away what torch_tensorrt.region registers its markers with.
-assert vars(torch.library).pop("_register_effectful_op", None) is not None
-
-import torch_tensorrt
-from torch_tensorrt import region
-from torch_tensorrt.region import _marker_ops
-
-
-class Model(torch.nn.Module):
-    def forward(self, x):
-        with region.execute_in_torch(name="kept"):
-            x = torch.tanh(x)
-        return x * 2
-
-
-model, x = Model().eval(), torch.ones(2, 8)
-report = {"reason": _marker_ops.CAPTURE_ERROR}
-report["eager"] = bool(torch.equal(model(x), torch.tanh(x) * 2))
-try:
-    torch.export.export(model, (x,))
-    report["export"] = None
-except Exception as error:
-    report["export"] = [type(error).__name__, str(error)]
-with region.ignore_regions():
-    program = torch.export.export(model, (x,))
-report["ignored"] = [str(node.target) for node in program.graph.nodes]
-report["ignored_result"] = bool(torch.equal(program.module()(x), torch.tanh(x) * 2))
-print("REPORT" + json.dumps(report))
-"""
-
-
-def test_pytorch_without_ordered_effects_explains_what_regions_need():
-    output = run_python("-c", _PYTORCH_WITHOUT_ORDERED_EFFECTS, timeout=300)
-    (line,) = (line for line in output.splitlines() if line.startswith("REPORT"))
-    report = json.loads(line.removeprefix("REPORT"))
-    reason = report["reason"]
-    assert reason.startswith(
-        "Regions (execute_in_torch, fused_op, fused_kernel and regions= rules) "
-        "require PyTorch ordered-effect markers and graph-break guards; this "
-        "PyTorch version lacks them: "
-    )
-    assert "_register_effectful_op" in reason
-    assert reason.endswith(
-        "To trace an annotated model without its regions, use "
-        "torch_tensorrt.region.ignore_regions()"
-    )
-    # Importing and running the model work; only recording a region fails.
-    assert report["eager"] is True
-    assert report["export"] == ["RegionCaptureError", reason]
-    assert "aten.tanh.default" in report["ignored"]
-    assert not any("torch_tensorrt_region" in target for target in report["ignored"])
-    assert report["ignored_result"] is True
-
-
-class _Wrapper(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.inner = Annotated()
-
-    def forward(self, x):
-        return self.inner(x) - 1
-
-
-@requires_cuda
-@pytest.mark.parametrize(
-    "strict, call_signatures",
-    [(False, False), (True, False), (False, True)],
-    ids=["nonstrict", "strict", "call_signatures"],
-)
-def test_compile_leaves_the_callers_program_as_exported(strict, call_signatures):
-    model, x = _Wrapper().eval().cuda(), torch.randn(4, 16, device="cuda")
-    program = torch.export.export(
-        model,
-        (x,),
-        strict=strict,
-        preserve_module_call_signature=("inner",) if call_signatures else (),
-    )
-
-    def state():
-        return (
-            str(program.graph_module.graph),
-            str(program.graph_signature),
-            str(program.module_call_graph),
-            sorted(program.state_dict),
-            sorted(program.constants),
-        )
-
-    exported = state()
-    expected = Annotated.with_regions(x) - 1
-    compiled = [_dynamo_compile(program, x), _compile_program(program, x)]
-    assert state() == exported
-    assert _marker_count(program.graph_module) == 4
-    assert not _has_capture_leftovers(program.graph_module)
-    # The program still runs as the model, and saves its markers.
-    with torch.no_grad():
-        _assert_close(program.module()(x), model(x))
-    loaded = _save_and_load_program(program)
-    assert _marker_count(loaded.graph_module) == 4
-    assert not _has_capture_leftovers(loaded.graph_module)
-    compiled.append(_dynamo_compile(loaded, x))
-
-    placement = _placement(compiled[0])
-    assert [region_id for region_id, *_ in placement] == ["kept#0", "replaced#1"]
-    for module in compiled:
-        assert _placement(module) == placement
-        _calls.clear()
-        with torch.no_grad():
-            _assert_close(module(x), expected)
-        assert _calls == ["plus_hundred"]

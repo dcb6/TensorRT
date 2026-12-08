@@ -670,11 +670,6 @@ def select_exported_regions(
     def names(arguments: Any) -> list[str]:
         return [argument.name for argument in arguments if isinstance(argument, tensor)]
 
-    from torch_tensorrt.region._session import current_session
-
-    # Set when torch_tensorrt.compile traced the model but torch.export could
-    # not record how the selected modules are called.
-    unrecorded = getattr(current_session(), "call_record_failure", None)
     return select_regions(
         ep.graph_module,
         regions,
@@ -686,11 +681,7 @@ def select_exported_regions(
             names(recorded[call].outputs) if call in recorded else None
         ),
         order_hint=(
-            f"torch.export could not record it ({unrecorded}). Select a module "
-            "that takes and returns one tensor, or write the scope in the "
-            "module's forward"
-            if unrecorded
-            else "Select a module that takes and returns one tensor, or export "
+            "Select a module that takes and returns one tensor, or export "
             "with torch.export.export(..., preserve_module_call_signature="
             "(<module path>,)); torch_tensorrt.compile records the order "
             "itself when it is given the nn.Module"

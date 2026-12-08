@@ -16,17 +16,15 @@ from torch_tensorrt.dynamo.region_compilation import (
     materialize_regions,
     normalize_region_scopes,
 )
-from torch_tensorrt.region._session import RegionCompilationSession
 
 
 def capture_regions(model, *inputs):
-    with RegionCompilationSession():
-        program = torch.export.export(model.eval(), inputs, strict=True)
-        program = normalize_region_scopes(program)
-        captured = program.graph_module
-        program = program.run_decompositions()
-        check_decomposed_regions(captured, program.graph_module)
-        graph = materialize_regions(program.module(), captured)
+    program = torch.export.export(model.eval(), inputs, strict=True)
+    program = normalize_region_scopes(program)
+    captured = program.graph_module
+    program = program.run_decompositions()
+    check_decomposed_regions(captured, program.graph_module)
+    graph = materialize_regions(program.module(), captured)
     erase_export_guards(graph)
     graph.graph.lint()
     graph.recompile()

@@ -3,11 +3,18 @@
 
 """Tensor boundary and whole-program restrictions for explicit regions."""
 
-from typing import Sequence
+from contextvars import ContextVar
+from typing import Optional, Sequence
 
 import torch
 from torch.export.graph_signature import OutputKind
 from torch_tensorrt.region._errors import RegionCaptureError
+
+# The model that torch_tensorrt.compile is tracing: it says more about its
+# mode than the program traced from it.
+TRACED_MODEL: ContextVar[Optional[torch.nn.Module]] = ContextVar(
+    "torch_tensorrt_region_traced_model", default=None
+)
 
 
 def validate_output_aliases(
@@ -63,18 +70,15 @@ def validate_eval_mode(gm: torch.fx.GraphModule) -> None:
 
     A traced program does not say whether its model was in training mode; the
     dropout it recorded does. Batch-norm updates show up as buffer mutations,
-    which ``validate_region_mutations`` rejects. A compile call that traced
-    the model itself names it on the compilation session, and the mode of that
-    model is checked instead: an eval-mode model may keep dropout active on
-    purpose.
+    which ``validate_region_mutations`` rejects. When ``torch_tensorrt.compile``
+    traced the model itself, the mode of that model is checked instead: an
+    eval-mode model may keep dropout active on purpose.
     """
-    from torch_tensorrt.region._session import current_session
-
     from ._capture import _SAMPLING_SWITCHES, _draws_random_numbers, region_hop_records
 
     if not region_hop_records(gm):
         return
-    model = getattr(current_session(), "traced_model", None)
+    model = TRACED_MODEL.get()
     if model is not None:
         validate_model_mode(model)
         return

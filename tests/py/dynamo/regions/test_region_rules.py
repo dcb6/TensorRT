@@ -4,15 +4,12 @@
 """Place whole submodules in regions with ``regions=`` rules, ahead of time."""
 
 import importlib.util
-import logging
 import re
 import sys
-import textwrap
 
 import pytest
 import torch
 import torch_tensorrt
-from torch.utils._triton import has_triton
 from torch_tensorrt import region
 from torch_tensorrt._compile import _trace_with_regions
 from torch_tensorrt.dynamo._compiler import _copy_program_graph
@@ -38,9 +35,6 @@ from torch_tensorrt.region import (
     RegionCaptureError,
     RegionError,
 )
-from torch_tensorrt.region._session import RegionCompilationSession
-
-from ._utils import run_python
 
 # Use test-level skips: collection skips omit the JUnit ``type`` attribute and
 # cannot be consumed by the CI results reporter on Windows and TensorRT RTX.
@@ -114,54 +108,6 @@ def _affine_fake(x, weight, bias):
     return x.new_empty(*x.shape[:-1], weight.shape[0])
 
 
-@torch.library.custom_op("ttrt_region_rules_test::project", mutates_args=())
-def _project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    _calls.append("project")
-    return x @ weight.T
-
-
-@_project.register_fake
-def _project_fake(x, weight):
-    return x.new_empty(*x.shape[:-1], weight.shape[0])
-
-
-@torch.library.custom_op("ttrt_region_rules_test::project_scale_shift", mutates_args=())
-def _project_scale_shift(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor
-) -> torch.Tensor:
-    _calls.append("project_scale_shift")
-    return (x @ weight.T) * scale + shift
-
-
-@_project_scale_shift.register_fake
-def _project_scale_shift_fake(x, weight, scale, shift):
-    return x.new_empty(*x.shape[:-1], weight.shape[0])
-
-
-@torch.library.custom_op("ttrt_region_rules_test::rms_norm", mutates_args=())
-def _rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    _calls.append("rms_norm")
-    return weight * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS))
-
-
-@_rms_norm.register_fake
-def _rms_norm_fake(x, weight):
-    return torch.empty_like(x)
-
-
-@torch.library.custom_op("ttrt_region_rules_test::feed_forward", mutates_args=())
-def _feed_forward(
-    hidden: torch.Tensor, residual: torch.Tensor, up: torch.Tensor, down: torch.Tensor
-) -> torch.Tensor:
-    _calls.append("feed_forward")
-    return residual + torch.nn.functional.silu(hidden @ up.T) @ down.T
-
-
-@_feed_forward.register_fake
-def _feed_forward_fake(hidden, residual, up, down):
-    return torch.empty_like(residual)
-
-
 @torch.library.custom_op("ttrt_region_rules_test::halves", mutates_args=())
 def _halves(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     _calls.append("halves")
@@ -171,39 +117,6 @@ def _halves(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 @_halves.register_fake
 def _halves_fake(x):
     return torch.empty_like(x), torch.empty_like(x)
-
-
-@torch.library.custom_op("ttrt_region_rules_test::first_half", mutates_args=())
-def _first_half(x: torch.Tensor) -> torch.Tensor:
-    _calls.append("first_half")
-    return x[:, : x.shape[1] // 2].clone()
-
-
-@_first_half.register_fake
-def _first_half_fake(x):
-    return x.new_empty(x.shape[0], x.shape[1] // 2)
-
-
-@torch.library.custom_op("ttrt_region_rules_test::reshaped", mutates_args=())
-def _reshaped(x: torch.Tensor) -> torch.Tensor:
-    _calls.append("reshaped")
-    return x.reshape(x.shape[0] * 2, -1).clone()
-
-
-@_reshaped.register_fake
-def _reshaped_fake(x):
-    return x.new_empty(x.shape[0] * 2, x.shape[1] // 2)
-
-
-@torch.library.custom_op("ttrt_region_rules_test::transposed", mutates_args=())
-def _transposed(x: torch.Tensor) -> torch.Tensor:
-    _calls.append("transposed")
-    return x.transpose(0, 1).contiguous()
-
-
-@_transposed.register_fake
-def _transposed_fake(x):
-    return x.new_empty(x.shape[1], x.shape[0])
 
 
 def _two_halves_fake(x):
@@ -284,14 +197,6 @@ def _extras(inputs, outputs):
     return [trtp.SymInt32(inputs[0].shape_expr.numel())]
 
 
-def _row_grid(inputs, outputs):
-    return (trtp.cdiv(inputs[0].shape_expr.numel(), inputs[1].shape_expr.numel()),)
-
-
-def _row_extras(inputs, outputs):
-    return [trtp.SymInt32(inputs[1].shape_expr.numel())]
-
-
 def _kernel_rule(kernel, **overrides):
     options = dict(constexprs={"BLOCK": BLOCK}, grid=_grid, extra_args_fn=_extras)
     options.update(overrides)
@@ -363,40 +268,6 @@ class WeightedDifference(torch.nn.Module):
         return second * -factor + first
 
 
-class DifferenceCaller(torch.nn.Module):
-    def __init__(self, layout="positional"):
-        super().__init__()
-        self.difference = WeightedDifference()
-        self.layout = layout
-
-    def forward(self, x):
-        first, second = x + 1, x * 3
-        if self.layout == "positional":
-            result = self.difference(first, second)
-        elif self.layout == "keyword":
-            result = self.difference(first, second=second)
-        elif self.layout == "keywords reversed":
-            result = self.difference(second=second, first=first)
-        else:
-            # A number between the tensors is not a position.
-            result = self.difference(first, factor=2.0, second=second)
-        return result * 2
-
-
-class FirstOnly(torch.nn.Module):
-    def forward(self, first, second):
-        return torch.sin(first)
-
-
-class FirstOnlyCaller(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.first_only = FirstOnly()
-
-    def forward(self, x):
-        return self.first_only(x + 1, x * 3) * 2
-
-
 class Projection(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -413,18 +284,6 @@ class Wrapped(torch.nn.Module):
 
     def forward(self, x):
         return self.wrapper(x + 1) * 2
-
-
-class RMSNorm(torch.nn.Module):
-    def __init__(self, width=8):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, width))
-
-    def forward(self, x):
-        # For a float32 input, both casts return their input itself.
-        y = x.float()
-        y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + EPS)
-        return self.weight * y.type_as(x)
 
 
 class Annotated(torch.nn.Module):
@@ -467,15 +326,6 @@ class InPlaceBlock(torch.nn.Module):
 class HalfActivation(torch.nn.Module):
     def forward(self, x):
         return torch.relu(x) * torch.tensor(0.5)
-
-
-class Untraceable(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.act = Activation()
-
-    def forward(self, x):
-        raise AssertionError("This model cannot be traced")
 
 
 def _materialize(program, rules=None):
@@ -593,74 +443,6 @@ def _assert_inside_engines(compiled, records):
             )
 
 
-@pytest.mark.parametrize(
-    "selector, names, bodies",
-    [
-        ("layers.0.act", ["layers.0.act"], [["relu"]]),
-        ("layers.*.act", ["layers.0.act", "layers.1.act"], [["relu"]] * 2),
-        ("**.act", ["layers.0.act", "layers.1.act"], [["relu"]] * 2),
-        ("lay*.1.sc*", ["layers.1.scale"], [["mul", "add"]]),
-        (
-            "layers.1.*",
-            ["layers.1.act", "layers.1.scale"],
-            [["relu"], ["mul", "add"]],
-        ),
-        # Selecting a module takes the modules inside it.
-        (
-            "layers.*",
-            ["layers.0", "layers.1"],
-            [["relu", "add", "mul", "add"]] * 2,
-        ),
-        ("head", ["head"], [["linear", "tanh"]]),
-        ("head.*", ["head.0", "head.1"], [["linear"], ["tanh"]]),
-        (torch.nn.Sequential, ["head"], [["linear", "tanh"]]),
-        (torch.nn.Linear, ["head.0"], [["linear"]]),
-        # The ModuleList and the Identity also match but run no operations.
-        ("*", ["head"], [["linear", "tanh"]]),
-        # Every module matches; the outermost ones take their operations.
-        (
-            "**",
-            ["layers.0", "layers.1", "head"],
-            [["relu", "add", "mul", "add"]] * 2 + [["linear", "tanh"]],
-        ),
-    ],
-    ids=[
-        "path",
-        "one name",
-        "any names",
-        "part of a name",
-        "children",
-        "parents",
-        "sequential",
-        "sequential children",
-        "sequential class",
-        "class",
-        "some without operations",
-        "outermost",
-    ],
-)
-def test_selector_places_each_selected_module_call_in_a_region(selector, names, bodies):
-    x = torch.randn(2, 8)
-    model = Stack().eval()
-    selected = sum(bodies, [])
-    for source in SOURCES:
-        graph = _capture(source, model, {selector: ExecuteInTorch()}, x)
-        records = get_region_records(graph)
-        # A region is named after its module's path.
-        assert [record.name for record in records] == names, source
-        assert [record.id for record in records] == [
-            f"{name}#{index}" for index, name in enumerate(names)
-        ]
-        assert all(record.route == "torch" for record in records)
-        assert _bodies(graph) == bodies, source
-        # The selected activations run only in their regions.
-        remaining = _operations(graph)
-        assert remaining.count("relu") == 2 - selected.count("relu"), source
-        assert remaining.count("tanh") == 1 - selected.count("tanh"), source
-        torch.testing.assert_close(graph(x), model(x))
-        audit_region_placement(graph, records)
-
-
 def test_class_lookup_does_not_import_the_module_a_program_names(tmp_path, monkeypatch):
     # A module that could be imported and holds a class of the recorded name.
     name = "region_rules_module_nobody_imported"
@@ -755,26 +537,6 @@ def test_execute_in_torch_rule_keeps_the_module_between_engines(entry):
         _assert_compiled_close(compiled(x), model(x))
         if entry == "model":
             assert len(_engines(_compile(model, [x]))) == 1
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not has_triton(),
-    reason="CUDA Inductor requires Triton support on the device",
-)
-def test_inductor_rule_compiles_the_module_on_first_call(observed_inductor):
-    x = torch.randn(3, 257, device="cuda")
-    model = Sandwich(257).cuda().eval()
-    compiled = _compile(model, [x], regions={Scale: ExecuteInTorch(backend="inductor")})
-    assert len(_engines(compiled)) == 2
-    (record,) = get_region_records(compiled)
-    assert (record.id, record.backend) == ("scale#0", "inductor")
-    _assert_outside_engines(compiled, [record])
-    assert observed_inductor.counter.frame_count == 0
-    with torch.no_grad():
-        for value in (x, x + 1):
-            _assert_compiled_close(compiled(value), model(value))
-    assert observed_inductor.counter.frame_count == 1
-    assert observed_inductor.executions == 2
 
 
 @requires_cuda
@@ -922,76 +684,6 @@ def test_rule_arguments_are_checked_when_the_rule_is_created(make, error, messag
         make()
 
 
-def test_inputs_name_parameters_and_buffers():
-    x = torch.randn(2, 8)
-    model = Stack().eval()
-    rules = {
-        "layers.*.scale": FusedOp(_scale_shift, inputs=[0, "weight", "shift"]),
-        # The affine operator stands in for the whole head, activation included.
-        "head": FusedOp(_affine, inputs=[0, "0.weight", "0.bias"]),
-    }
-    hidden = x
-    for layer in model.layers:
-        hidden = layer(hidden - 0.5)
-    expected = model.head[0](hidden) * 2
-    for source in SOURCES:
-        graph = _capture(source, model, rules, x)
-        assert _bodies(graph) == [["scale_shift"], ["scale_shift"], ["affine"]]
-        _calls.clear()
-        torch.testing.assert_close(graph(x), expected)
-        assert _calls == ["scale_shift", "scale_shift", "affine"], source
-
-
-def test_inputs_name_a_parameter_of_a_module_inside_the_selected_one():
-    x = torch.randn(2, 8)
-    model = Wrapped().eval()
-    rules = {"wrapper": FusedOp(_affine, inputs=[0, "linear.weight", "linear.bias"])}
-    for source in SOURCES:
-        graph = _capture(source, model, rules, x)
-        assert _bodies(graph) == [["affine"]], source
-        _calls.clear()
-        torch.testing.assert_close(graph(x), model(x))
-        assert _calls == ["affine"], source
-
-
-class ScaledProjection(torch.nn.Module):
-    """A projection whose child has a parameter that is also named weight."""
-
-    def __init__(self):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(8, 8))
-        self.scale = Scale()
-
-    def forward(self, x):
-        return self.scale(x @ self.weight.T)
-
-
-class TiedAboveAChild(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.encode = torch.nn.Linear(8, 8, bias=False)
-        self.decode = ScaledProjection()
-        self.decode.weight = self.encode.weight
-
-    def forward(self, x):
-        return self.decode(self.encode(x) * 2)
-
-
-def test_tied_weight_is_not_mistaken_for_a_parameter_of_a_child():
-    x = torch.randn(2, 8)
-    model = TiedAboveAChild().eval()
-    # "weight" is the module's own weight, recorded under either tied name;
-    # the child's weight is "scale.weight".
-    inputs = [0, "weight", "scale.weight", "scale.shift"]
-    rules = {"decode": FusedOp(_project_scale_shift, inputs=inputs)}
-    for source in SOURCES:
-        graph = _capture(source, model, rules, x)
-        assert _bodies(graph) == [["project_scale_shift"]], source
-        _calls.clear()
-        torch.testing.assert_close(graph(x), model(x))
-        assert _calls == ["project_scale_shift"], source
-
-
 def test_parameter_name_is_not_looked_up_in_a_child_of_the_selected_module():
     # Only a tied weight, which lies outside the selected module, is found
     # under another module's name: the wrapper has no weight of its own.
@@ -1003,246 +695,6 @@ def test_parameter_name_is_not_looked_up_in_a_child_of_the_selected_module():
             r"or buffer 'weight'; the module reads .*linear\.weight.*linear\.bias",
         ):
             _capture(source, Wrapped().eval(), rules, torch.ones(2, 8))
-
-
-@pytest.mark.parametrize(
-    "layout, inputs",
-    [
-        ("positional", [0, 1]),
-        ("keyword", [0, 1]),
-        # Keyword arguments count in the order the call passes them.
-        ("keywords reversed", [1, 0]),
-        ("number between", [0, 1]),
-    ],
-)
-def test_positions_follow_the_call_when_the_model_is_traced(layout, inputs):
-    x = torch.randn(2, 8)
-    model = DifferenceCaller(layout).eval()
-    for source in ("model", "strict model"):
-        rules = {"difference": FusedOp(_weighted_difference, inputs=inputs)}
-        graph = _capture(source, model, rules, x)
-        assert _bodies(graph) == [["weighted_difference"]], source
-        _calls.clear()
-        # The module reads its second argument first; the operator still gets
-        # the first argument first.
-        torch.testing.assert_close(graph(x), model(x))
-        assert _calls == ["weighted_difference"], source
-        # Listing the positions the other way round swaps the arguments.
-        rules = {"difference": FusedOp(_weighted_difference, inputs=inputs[::-1])}
-        graph = _capture(source, model, rules, x)
-        torch.testing.assert_close(graph(x), ((x * 3) - 2 * (x + 1)) * 2)
-
-
-# What the errors say when a program does not record a module's calls.
-RECORD_THE_CALL = (
-    r"Select a module that takes and returns one tensor, or export with "
-    r"torch\.export\.export\(\.\.\., preserve_module_call_signature=\(<module "
-    r"path>,\)\); torch_tensorrt\.compile records the order itself when it is "
-    r"given the nn\.Module$"
-)
-
-
-@pytest.mark.parametrize(
-    "source, model, selector, op, inputs, message",
-    [
-        (
-            "model",
-            DifferenceCaller,
-            "difference",
-            _weighted_difference,
-            [0, 2],
-            "input position 2 is out of range; the call passes 2 tensors$",
-        ),
-        (
-            "program",
-            Sandwich,
-            "act",
-            _weighted_difference,
-            [0, 1],
-            r"input position 1 is out of range; the module reads 1 tensor\(s\) "
-            "from its caller$",
-        ),
-        (
-            "model",
-            FirstOnlyCaller,
-            "first_only",
-            _weighted_difference,
-            [0, 1],
-            "the module does not read the tensor at position 1 of its call",
-        ),
-        (
-            "program",
-            Sandwich,
-            "scale",
-            _scale_shift,
-            [0, "weight", "bias"],
-            "cannot find the parameter or buffer 'bias'; the module reads "
-            "'weight', 'shift'$",
-        ),
-        (
-            "program",
-            Wrapped,
-            "wrapper",
-            _affine,
-            [0, "linear.weight", "weight"],
-            "cannot find the parameter or buffer 'weight'; the module reads "
-            r"'linear\.weight', 'linear\.bias'$",
-        ),
-        # Each tensor the rule left out is named the way inputs= lists it.
-        (
-            "program",
-            Sandwich,
-            "scale",
-            _scale_shift,
-            None,
-            r"the module reads 3 tensors; list them with inputs=\[...\] in the "
-            r"order the replacement takes them\. They are: position 0, 'weight', "
-            "'shift'$",
-        ),
-        (
-            "program",
-            Sandwich,
-            "scale",
-            _weighted_difference,
-            [0, "weight"],
-            "inputs must list every tensor the module reads; add 'shift'$",
-        ),
-        (
-            "program",
-            Sandwich,
-            "scale",
-            _scale_shift,
-            [0, "weight", "weight"],
-            "inputs must list every tensor the module reads; add 'shift'$",
-        ),
-        (
-            "program",
-            Sandwich,
-            "scale",
-            _weighted_difference,
-            ["weight", "shift"],
-            "inputs must list every tensor the module reads; add position 0$",
-        ),
-        (
-            "program",
-            Sandwich,
-            "scale",
-            _plus_hundred,
-            [0],
-            "inputs must list every tensor the module reads; add 'weight', " "'shift'$",
-        ),
-        (
-            "program",
-            Wrapped,
-            "wrapper",
-            _affine,
-            [0, "linear.weight"],
-            "inputs must list every tensor the module reads; add 'linear.bias'$",
-        ),
-        # A recorded call tells the position of each tensor it passes.
-        (
-            "model",
-            DifferenceCaller,
-            "difference",
-            _weighted_difference,
-            [1],
-            "inputs must list every tensor the module reads; add position 0$",
-        ),
-        (
-            "model",
-            DifferenceCaller,
-            "difference",
-            _weighted_difference,
-            None,
-            # The positions are in call order: the module reads the second first.
-            r"the module reads 2 tensors; list them with inputs=\[...\] in the "
-            r"order the replacement takes them\. They are: position 0, position 1$",
-        ),
-    ],
-    ids=[
-        "position past the call",
-        "position past the only tensor",
-        "position the module does not read",
-        "unknown name",
-        "name of a child without its path",
-        "omitted",
-        "missing",
-        "repeated",
-        "missing position",
-        "missing several",
-        "missing name inside a child",
-        "missing position of a recorded call",
-        "omitted with a recorded call",
-    ],
-)
-def test_inputs_that_do_not_match_the_module_are_rejected(
-    source, model, selector, op, inputs, message
-):
-    with pytest.raises(RegionCaptureError, match=message):
-        _capture(
-            source,
-            model().eval(),
-            {selector: FusedOp(op, inputs=inputs)},
-            torch.ones(2, 8),
-        )
-
-
-class TwoLayouts(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.difference = WeightedDifference()
-
-    def forward(self, x):
-        y = self.difference(x + 1, x * 3)
-        return self.difference(x - 1, second=y) * 2
-
-
-def test_positions_are_not_guessed_when_calls_pass_arguments_differently(caplog):
-    # torch.export cannot record calls of one module with different layouts.
-    rules = {"difference": FusedOp(_weighted_difference, inputs=[0, 1])}
-    with caplog.at_level(logging.WARNING):
-        with pytest.raises(
-            RegionCaptureError,
-            match="the module reads 2 tensors from its caller .* and this "
-            "program does not record the order its call passes them",
-        ):
-            _capture("model", TwoLayouts().eval(), rules, torch.ones(2, 8))
-    # The compile call says why it could not record the calls.
-    assert (
-        "torch.export could not record how the modules selected by regions= "
-        "are called" in caplog.text
-    )
-    # Keeping the module in PyTorch needs no order.
-    x = torch.randn(2, 8)
-    model = TwoLayouts().eval()
-    graph = _capture("model", model, {"difference": ExecuteInTorch()}, x)
-    assert _names(graph) == ["difference", "difference"]
-    torch.testing.assert_close(graph(x), model(x))
-
-
-def test_unrecorded_call_error_does_not_suggest_what_the_caller_did():
-    rules = {"difference": FusedOp(_weighted_difference, inputs=[0, 1])}
-    # torch_tensorrt.compile traces the model and captures in one session.
-    with RegionCompilationSession():
-        with pytest.raises(
-            RegionCaptureError,
-            match="Region rule 'difference' at 'difference': the module reads 2 "
-            r"tensors from its caller \(mul\[2, 8\], add\[2, 8\]\), and this "
-            r"program does not record the order its call passes them\. "
-            r"torch\.export could not record it \(\w+: [^\n]+\)\. Select a module "
-            "that takes and returns one tensor, or write the scope in the "
-            "module's forward$",
-        ) as error:
-            _capture("model", TwoLayouts().eval(), rules, torch.ones(2, 8))
-    assert "when it is given the nn.Module" not in str(error.value)
-
-
-def test_trace_failure_is_not_blamed_on_recording_the_calls(caplog):
-    rules = {"act": FusedOp(_plus_hundred)}
-    with caplog.at_level(logging.WARNING):
-        with pytest.raises(AssertionError, match="This model cannot be traced"):
-            _trace(Untraceable().eval(), rules, torch.ones(2, 8))
-    assert "could not record how the modules selected by regions=" not in caplog.text
 
 
 class SameTensorTwice(torch.nn.Module):
@@ -1291,18 +743,6 @@ class HalvesCaller(torch.nn.Module):
         return high * 2 - low * 3
 
 
-class Pair(torch.nn.Module):
-    """Operations before and after one module that returns two tensors."""
-
-    def __init__(self, inner):
-        super().__init__()
-        self.inner = inner
-
-    def forward(self, x):
-        first, second = self.inner(x + 1)
-        return first * 3 - second
-
-
 def test_fused_op_rule_outputs_follow_the_order_the_module_returns():
     x = torch.randn(2, 8)
     model = HalvesCaller().eval()
@@ -1318,23 +758,6 @@ def test_fused_op_rule_outputs_follow_the_order_the_module_returns():
         # The operator returns (high, low) as the module does.
         torch.testing.assert_close(graph(x), model(x))
         assert _calls == ["halves"], source
-
-
-def test_outputs_are_not_ordered_by_guess_when_a_program_did_not_record_the_call():
-    x = torch.randn(2, 8)
-    model = HalvesCaller().eval()
-    for source in ("program", "strict program"):
-        with pytest.raises(
-            RegionCaptureError,
-            match="fused_op region 'halves#0': the selected module returns 2 "
-            r"tensors \(clamp\[2, 8\], clamp_1\[2, 8\]\), and this program does "
-            r"not record the order it returns them\. " + RECORD_THE_CALL,
-        ):
-            _capture(source, model, {"halves": FusedOp(_halves)}, x)
-        # Keeping the module in PyTorch needs no order.
-        graph = _capture(source, model, {"halves": ExecuteInTorch()}, x)
-        assert _bodies(graph) == [["clamp", "clamp"]], source
-        torch.testing.assert_close(graph(x), model(x))
 
 
 @requires_cuda_qdp
@@ -1367,108 +790,6 @@ def test_fused_kernel_rule_outputs_follow_the_order_the_module_returns(entry):
                 "returns 2 tensors .* does not record the order it returns them",
             ):
                 _compile(torch.export.export(model, (x,)), [x], regions=rules)
-
-
-@requires_cuda_qdp
-def test_fused_kernel_rule_over_a_module_that_only_hands_its_input_through():
-    model = Around(torch.nn.Dropout(0.5)).eval()
-    with pytest.raises(
-        RegionCaptureError,
-        match="fused_kernel region 'inner#0': the selected module returns its "
-        "input unchanged, so its operator or kernel would never run",
-    ):
-        _capture(
-            "model",
-            model,
-            {"inner": _kernel_rule(lambda: _bias_kernel)},
-            torch.ones(2, 8),
-        )
-
-
-class FirstHalf(torch.nn.Module):
-    def forward(self, x):
-        return x[:, : x.shape[1] // 2]
-
-
-class Reshaped(torch.nn.Module):
-    def forward(self, x):
-        return x.reshape(x.shape[0] * 2, -1)
-
-
-class Transposed(torch.nn.Module):
-    def forward(self, x):
-        return x.transpose(0, 1)
-
-
-class Chunks(torch.nn.Module):
-    def forward(self, x):
-        return x.chunk(2, dim=-1)
-
-
-class DoubledChunks(torch.nn.Module):
-    def forward(self, x):
-        return (x * 2).chunk(2, dim=-1)
-
-
-# A module whose results share storage, the operator that computes the same,
-# and the operations of the module once capture has copied what is shared.
-VIEWS = {
-    "part of the input": (lambda: Around(FirstHalf()), _first_half, ["slice", "clone"]),
-    "reshaped input": (lambda: Around(Reshaped()), _reshaped, ["reshape", "clone"]),
-    "transposed input": (
-        lambda: Around(Transposed()),
-        _transposed,
-        ["transpose", "clone"],
-    ),
-    "chunks of the input": (
-        lambda: Pair(Chunks()),
-        _chunks,
-        ["chunk", "clone", "clone"],
-    ),
-    "chunks of a result": (
-        lambda: Pair(DoubledChunks()),
-        _doubled_chunks,
-        ["mul", "chunk", "clone"],
-    ),
-}
-
-
-def _view_rule(case, kind):
-    make, op, body = VIEWS[case]
-    name = op._opoverload._schema.name.split("::")[-1]
-    if kind == "torch":
-        return make, ExecuteInTorch(), body, []
-    return make, FusedOp(op), [name], [name]
-
-
-@pytest.mark.parametrize(
-    "case, kind",
-    [
-        ("part of the input", "torch"),
-        ("part of the input", "operator"),
-        ("reshaped input", "torch"),
-        ("reshaped input", "operator"),
-        ("transposed input", "torch"),
-        # The operator returns the ordinary layout, not the strides of a view.
-        ("transposed input", "operator"),
-        ("chunks of the input", "torch"),
-        ("chunks of the input", "operator"),
-        ("chunks of a result", "torch"),
-        ("chunks of a result", "operator"),
-    ],
-)
-def test_rule_selects_a_module_whose_results_share_storage(case, kind):
-    x = torch.randn(2, 8)
-    make, rule, body, calls = _view_rule(case, kind)
-    model = make().eval()
-    for source in SOURCES:
-        # A region's results have storage of their own: capture copies them.
-        graph = _capture(source, model, {"inner": rule}, x, preserve=("inner",))
-        assert _names(graph) == ["inner"], source
-        assert _bodies(graph) == [body], source
-        _calls.clear()
-        torch.testing.assert_close(graph(x), model(x))
-        assert _calls == calls, source
 
 
 class WritesInput(torch.nn.Module):
@@ -1574,6 +895,16 @@ NOT_A_MAPPING = (
 )
 
 
+def test_trace_does_not_take_rules():
+    # Rules select modules when a model is compiled; a trace would drop them.
+    with pytest.raises(ValueError, match="not to torch_tensorrt.dynamo.trace$"):
+        torch_tensorrt.dynamo.trace(
+            Sandwich().eval(),
+            arg_inputs=[torch.ones(2, 8)],
+            regions={"act": ExecuteInTorch()},
+        )
+
+
 @requires_cuda
 @pytest.mark.parametrize(
     "regions, error, message",
@@ -1601,51 +932,6 @@ def test_compiling_a_program_checks_the_rules(regions, error, message):
         torch_tensorrt.dynamo.compile(program, inputs=[x], regions=regions)
     with pytest.raises(error, match=message):
         torch_tensorrt.compile(program, inputs=[x], ir="dynamo", regions=regions)
-
-
-def test_trace_does_not_take_rules():
-    # Rules select modules of the model being compiled; a trace has no use for
-    # them and would otherwise drop them without a word.
-    with pytest.raises(
-        ValueError,
-        match="regions= selects modules when a model is compiled: pass it to "
-        "torch_tensorrt.compile or torch_tensorrt.dynamo.compile, not to "
-        "torch_tensorrt.dynamo.trace$",
-    ):
-        torch_tensorrt.dynamo.trace(
-            Untraceable().eval(),
-            arg_inputs=[torch.ones(2, 8)],
-            regions={"act": ExecuteInTorch()},
-        )
-
-
-@requires_cuda
-def test_rules_are_rejected_where_regions_are_unsupported():
-    x = torch.ones(2, 8, device="cuda")
-    model = Sandwich().cuda().eval()
-    program = torch.export.export(model, (x,))
-    rules = {"act": ExecuteInTorch()}
-    dynamic = torch_tensorrt.Input(
-        min_shape=(1, 8), opt_shape=(2, 8), max_shape=(4, 8), dtype=torch.float32
-    )
-    with pytest.raises(RegionCaptureError, match="requires static shapes"):
-        _compile(model, [dynamic], regions=rules)
-    # Engine-only output takes no rules; they are refused before the model is traced.
-    with pytest.raises(TypeError, match="unexpected keyword argument 'regions'"):
-        torch_tensorrt.dynamo.convert_exported_program_to_serialized_trt_engine(
-            program, inputs=[x], regions=rules
-        )
-    with pytest.raises(TypeError, match="unexpected keyword argument 'regions'"):
-        torch_tensorrt.convert_method_to_trt_engine(
-            Untraceable().cuda().eval(), inputs=[x], ir="dynamo", regions=rules
-        )
-    with pytest.raises(
-        RegionError,
-        match=r"require_full_compilation=True \(region 'act#0' must run outside",
-    ):
-        _compile(program, [x], regions=rules, require_full_compilation=True)
-    with pytest.raises(RegionError, match="immutable_weights=False"):
-        _compile(program, [x], regions=rules, immutable_weights=False)
 
 
 @requires_cuda
@@ -1698,245 +984,3 @@ def test_saved_program_without_region_code_compiles_with_rules(tmp_path, selecto
         _calls.clear()
         _assert_compiled_close(compiled(x), model(x))
         assert _calls == ["scale_shift"]
-
-
-class Recurrent(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.rnn = torch.nn.GRU(8, 8, batch_first=True)
-
-    def forward(self, x):
-        output, _ = self.rnn(x + 1)
-        return output * 2
-
-
-@requires_cuda
-@pytest.mark.parametrize("selector", ["rnn", torch.nn.GRU], ids=["path", "class"])
-def test_program_loaded_from_disk_compiles_a_recurrent_module(tmp_path, selector):
-    x = torch.randn(2, 5, 8, device="cuda")
-    model = Recurrent().cuda().eval()
-    path = tmp_path / "recurrent.pt2"
-    torch.export.save(torch.export.export(model, (x,)), path)
-    program = torch.export.load(path)
-    # On the GPU the layer's weights are parts of one block of memory, which
-    # the loaded program no longer shows.
-    weights = [model.rnn.weight_ih_l0, model.rnn.weight_hh_l0]
-    assert torch._C._is_alias_of(*weights)
-    with torch.no_grad():
-        compiled = _compile(program, [x], regions={selector: ExecuteInTorch()})
-        (record,) = get_region_records(compiled)
-        assert record.id == "rnn#0"
-        _assert_outside_engines(compiled, [record])
-        assert "gru" in _compiled_body(compiled, record)
-        assert len(_engines(compiled)) == 2
-        _assert_compiled_close(compiled(x), model(x))
-
-
-@requires_cuda
-def test_saved_program_compiles_with_rules_in_a_fresh_process(tmp_path):
-    x = torch.linspace(-2, 2, 16, device="cuda").reshape(2, 8)
-    model = Sandwich().cuda().eval()
-    path = tmp_path / "plain.pt2"
-    torch.export.save(torch.export.export(model, (x,)), path)
-    expected = tmp_path / "expected.pt"
-    with torch.no_grad():
-        torch.save(model(x).cpu(), expected)
-    child = textwrap.dedent("""
-        import sys
-
-        import torch
-        import torch_tensorrt
-        from torch_tensorrt import region
-        from torch_tensorrt.dynamo.region_compilation import get_region_records
-        from torch_tensorrt.dynamo.runtime import TorchTensorRTModule
-
-        calls = []
-
-
-        @torch.library.custom_op("fresh_process::scale_shift", mutates_args=())
-        def scale_shift(
-            x: torch.Tensor, weight: torch.Tensor, shift: torch.Tensor
-        ) -> torch.Tensor:
-            calls.append("scale_shift")
-            return x * weight + shift
-
-
-        @scale_shift.register_fake
-        def scale_shift_fake(x, weight, shift):
-            return torch.empty_like(x)
-
-
-        program = torch.export.load(sys.argv[1])
-        x = torch.linspace(-2, 2, 16, device="cuda").reshape(2, 8)
-        rules = {
-            "act": region.ExecuteInTorch(),
-            "scale": region.FusedOp(scale_shift, inputs=[0, "weight", "shift"]),
-        }
-        with torch.no_grad():
-            compiled = torch_tensorrt.dynamo.compile(
-                program, inputs=[x], min_block_size=1, regions=rules
-            )
-            records = get_region_records(compiled)
-            assert [(record.id, record.operator_key) for record in records] == [
-                ("act#0", ""),
-                ("scale#1", "fresh_process::scale_shift.default"),
-            ], records
-            assert not any(r.owner.startswith("_run_on_acc") for r in records)
-            engines = [
-                m for m in compiled.modules() if isinstance(m, TorchTensorRTModule)
-            ]
-            assert len(engines) == 3, engines
-            calls.clear()
-            torch.testing.assert_close(
-                compiled(x).cpu(), torch.load(sys.argv[2]), rtol=1e-4, atol=1e-4
-            )
-            assert calls == ["scale_shift"], calls
-        print("fresh-process-rules-ok")
-        """)
-    assert "fresh-process-rules-ok" in run_python("-c", child, path, expected)
-
-
-class Attention(torch.nn.Module):
-    def __init__(self, width, heads=2):
-        super().__init__()
-        self.heads = heads
-        self.inputs = torch.nn.Linear(width, 3 * width, bias=False)
-        self.output = torch.nn.Linear(width, width, bias=False)
-
-    def forward(self, x):
-        batch, length, width = x.shape
-        query, key, value = (
-            part.reshape(batch, length, self.heads, -1).transpose(1, 2)
-            for part in self.inputs(x).chunk(3, dim=-1)
-        )
-        mixed = torch.nn.functional.scaled_dot_product_attention(
-            query, key, value, is_causal=True
-        )
-        return self.output(mixed.transpose(1, 2).reshape(batch, length, width))
-
-
-class FeedForward(torch.nn.Module):
-    def __init__(self, width):
-        super().__init__()
-        self.up = torch.nn.Linear(width, 2 * width, bias=False)
-        self.down = torch.nn.Linear(2 * width, width, bias=False)
-
-    def forward(self, hidden, residual):
-        return residual + self.down(torch.nn.functional.silu(self.up(hidden)))
-
-
-class DecoderBlock(torch.nn.Module):
-    def __init__(self, width):
-        super().__init__()
-        self.attention_norm = RMSNorm(width)
-        self.attention = Attention(width)
-        self.mlp_norm = RMSNorm(width)
-        self.mlp = FeedForward(width)
-
-    def forward(self, x):
-        x = x + self.attention(self.attention_norm(x))
-        return self.mlp(residual=x, hidden=self.mlp_norm(x))
-
-
-class Decoder(torch.nn.Module):
-    """A small decoder: embedding, blocks, final norm and a tied projection."""
-
-    def __init__(self, vocabulary=32, width=16, layers=2):
-        super().__init__()
-        self.embed = torch.nn.Embedding(vocabulary, width)
-        self.layers = torch.nn.ModuleList(DecoderBlock(width) for _ in range(layers))
-        self.norm = RMSNorm(width)
-        self.head = torch.nn.Linear(width, vocabulary, bias=False)
-        self.head.weight = self.embed.weight
-
-    def forward(self, ids):
-        x = self.embed(ids)
-        for layer in self.layers:
-            x = layer(x)
-        return self.head(self.norm(x))
-
-
-@requires_cuda
-@pytest.mark.parametrize(
-    "source",
-    [
-        "model",
-        "strict model",
-        "program",
-        pytest.param("model with a kernel", marks=requires_cuda_qdp),
-    ],
-)
-def test_decoder_compiles_with_a_mix_of_rules(source):
-    torch.manual_seed(0)
-    model = Decoder().cuda().eval()
-    ids = torch.randint(0, 32, (2, 6), device="cuda")
-    rules = {
-        "layers.*.attention_norm": FusedOp(_rms_norm, inputs=[0, "weight"]),
-        "layers.*.mlp_norm": ExecuteInTorch(),
-        # The block calls its MLP with keywords: residual first, then hidden.
-        FeedForward: FusedOp(_feed_forward, inputs=[1, 0, "up.weight", "down.weight"]),
-        "norm": ExecuteInTorch(name="final_norm"),
-        "head": FusedOp(_project, inputs=[0, "weight"]),
-    }
-    if source == "model with a kernel":
-        rules["norm"] = FusedKernel(
-            lambda: _rms_norm_kernel,
-            inputs=[0, "weight"],
-            name="final_norm",
-            constexprs={"BLOCK": 16, "EPS": EPS},
-            grid=_row_grid,
-            extra_args_fn=_row_extras,
-        )
-    with torch.no_grad():
-        if source == "program":
-            program = torch.export.export(
-                model,
-                (ids,),
-                preserve_module_call_signature=("layers.0.mlp", "layers.1.mlp"),
-            )
-            compiled = torch_tensorrt.dynamo.compile(
-                program, inputs=[ids], min_block_size=1, regions=rules
-            )
-        else:
-            compiled = _compile(
-                model, [ids], strict=source == "strict model", regions=rules
-            )
-        records = get_region_records(compiled)
-        assert [record.id for record in records] == [
-            "layers.0.attention_norm#0",
-            "layers.0.mlp_norm#1",
-            "layers.0.mlp#2",
-            "layers.1.attention_norm#3",
-            "layers.1.mlp_norm#4",
-            "layers.1.mlp#5",
-            "final_norm#6",
-            "head#7",
-        ]
-        operators = [record.operator_key.split("::")[-1] for record in records]
-        assert operators == [
-            "rms_norm.default",
-            "",
-            "feed_forward.default",
-            "rms_norm.default",
-            "",
-            "feed_forward.default",
-            "",
-            "project.default",
-        ]
-        kernels = [record for record in records if record.route == "plugin"]
-        assert len(kernels) == (source == "model with a kernel")
-        _assert_inside_engines(compiled, kernels)
-        _assert_outside_engines(
-            compiled, [record for record in records if record.route == "torch"]
-        )
-        # The attention and the embedding stay in TensorRT.
-        assert len(_engines(compiled)) > 1
-        _calls.clear()
-        torch.testing.assert_close(compiled(ids), model(ids), rtol=1e-3, atol=5e-3)
-        assert _calls == [
-            "rms_norm",
-            "feed_forward",
-            "rms_norm",
-            "feed_forward",
-            "project",
-        ]

@@ -23,8 +23,6 @@ from ._operators import check_operator
 # A position among the tensors the module call receives, or the name of one of
 # the module's parameters or buffers.
 RuleInput = Union[int, str]
-# A module path, a module class, or a module of the model being compiled.
-RegionSelector = Union[str, type, torch.nn.Module]
 
 
 def check_name(name: Optional[str], api: str) -> None:
@@ -164,7 +162,6 @@ class FusedKernel:
 
 
 RegionRule = Union[ExecuteInTorch, FusedOp, FusedKernel]
-RegionRules = Mapping[RegionSelector, RegionRule]
 
 
 def check_rules(regions: Any) -> None:

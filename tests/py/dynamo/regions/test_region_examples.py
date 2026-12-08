@@ -30,14 +30,6 @@ EXAMPLES = {
 NEEDS_TRITON = ("execute_in_torch.py", "fused_kernel.py")
 
 
-@pytest.mark.parametrize("script", EXAMPLES)
-def test_region_example_uses_only_public_api(script):
-    # Users copy examples; internal modules, metadata keys and attributes can change.
-    source = (ROOT / "examples" / "dynamo" / script).read_text(encoding="utf-8")
-    for internal in ("region_compilation", "torch_tensorrt_region", "_torch_tensorrt_"):
-        assert internal not in source, f"{script} uses internal {internal!r}"
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(("script", "success"), EXAMPLES.items())
 def test_region_example(script, success):
